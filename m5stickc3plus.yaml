@@ -1,3 +1,8 @@
+# Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
+# Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
+# Changes: new screen, battery level, volume slider, longer listening time,
+# and no open fallback hotspot.
+
 substitutions:
   name: m5sticks3-voice
   friendly_name: "M5StickS3 Voice"
@@ -16,12 +21,17 @@ globals:
   - id: last_heard
     type: std::string
     restore_value: no
-    initial_value: '" "'
+    initial_value: '""'
+
+  - id: last_reply
+    type: std::string
+    restore_value: no
+    initial_value: '""'
 
   - id: last_error
     type: std::string
     restore_value: no
-    initial_value: '" "'
+    initial_value: '""'
 
 esphome:
   name: ${name}
@@ -210,7 +220,8 @@ esphome:
       then:
         - audio_dac.set_volume:
             id: es8311_dac
-            volume: 80%
+            volume: !lambda 'return id(speaker_volume).state / 100.0f;'
+        - component.update: sticks3_display
 
 esp32:
   variant: esp32s3
@@ -222,6 +233,10 @@ logger:
 
 api:
   id: ha_api
+  on_client_connected:
+    - component.update: sticks3_display
+  on_client_disconnected:
+    - component.update: sticks3_display
   encryption:
     key: !secret ha_api_pw
 
@@ -233,10 +248,7 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
 
-  ap:
-    ssid: "M5StickS3 Fallback"
 
-captive_portal:
 
 network:
   tcp_send_buffer: 32kB
@@ -383,6 +395,7 @@ voice_assistant:
 
   on_tts_start:
     - lambda: |-
+        id(last_reply) = x;
         id(va_screen_state) = 4;
     - component.update: sticks3_display
 
@@ -402,7 +415,7 @@ voice_assistant:
           not:
             voice_assistant.is_running:
         timeout: 30s
-    - delay: 1500ms
+    - delay: 5s
     - if:
         condition:
           not:
@@ -421,6 +434,24 @@ voice_assistant:
 # ---------------------------------------------------------
 
 binary_sensor:
+  - platform: template
+    id: plugged_in
+    name: "Plugged in"
+    device_class: plug
+    lambda: |-
+      static uint32_t checked = 0;
+      static bool usb = false;
+      if (checked == 0 || millis() - checked > 2000) {
+        uint8_t raw[2];
+        if (id(m5pm1).read_bytes(0x24, raw, 2)) {
+          usb = (raw[0] | ((raw[1] & 0x0F) << 8)) > 4000;
+        }
+        checked = millis();
+      }
+      return usb;
+    on_state:
+      - component.update: sticks3_display
+
   - platform: gpio
     id: push_to_talk
     name: "Push to Talk"
@@ -488,7 +519,7 @@ script:
   - id: va_listen_timeout
     mode: restart
     then:
-      - delay: 8s
+      - delay: 25s
 
       - if:
           condition:
@@ -541,14 +572,74 @@ light:
     output: lcd_backlight_output
     restore_mode: ALWAYS_ON
 
+# ---------------------------------------------------------
+# BATTERY
+# Percentages follow M5Stack's own voltage curve.
+# ---------------------------------------------------------
+
+sensor:
+  - platform: template
+    id: battery_level
+    name: "Battery"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: |-
+      uint8_t raw[2];
+      if (!id(m5pm1).read_bytes(0x22, raw, 2)) return {};
+      const int mv = raw[0] | ((raw[1] & 0x0F) << 8);
+      if (mv < 2500) return {};
+      if (mv <= 3300) return 0.0f;
+      if (mv <= 3500) return (mv - 3300) * 10.0f / 200.0f;
+      if (mv <= 3600) return 10.0f + (mv - 3500) * 10.0f / 100.0f;
+      if (mv <= 4100) return 20.0f + (mv - 3600) * 80.0f / 500.0f;
+      return 100.0f;
+    filters:
+      # Smooths out the dip while the speaker is playing
+      - sliding_window_moving_average:
+          window_size: 4
+          send_every: 1
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      - component.update: sticks3_display
+    on_time:
+      # New minute: redraw the clock and battery
+      - seconds: 0
+        then:
+          - component.update: sticks3_display
+
+# ---------------------------------------------------------
+# SCREEN
+# ---------------------------------------------------------
+
 font:
-  - file: "gfonts://Roboto"
-    id: font_small
-    size: 16
+  - file: "gfonts://Roboto@500"
+    id: font_clock
+    size: 48
+    bpp: 4
+    glyphs: "0123456789:"
+
+  - file: "gfonts://Roboto@500"
+    id: font_large
+    size: 22
+    bpp: 4
 
   - file: "gfonts://Roboto"
-    id: font_large
-    size: 26
+    id: font_text
+    size: 17
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+
+  - file: "gfonts://Roboto@500"
+    id: font_small
+    size: 14
+    bpp: 4
 
 display:
   - platform: mipi_spi
@@ -577,58 +668,151 @@ display:
     invert_colors: true
 
     lambda: |-
-      it.fill(Color(0, 0, 0));
+      const Color bg(8, 11, 20), panel(27, 33, 50), white(240, 244, 250), dim(136, 148, 172);
+      const Color blue(56, 139, 253), amber(255, 176, 32), green(46, 204, 113), red(240, 72, 72);
+      const int state = id(va_screen_state);
+      const bool online = id(ha_api).is_connected();
 
-      switch (id(va_screen_state)) {
-        case 0:
-          // Ready
-          it.filled_circle(120, 35, 16, Color(100, 100, 100));
-          it.printf(120, 65, id(font_large),
-                    TextAlign::TOP_CENTER, "READY");
-          break;
+      // Rounded bar
+      auto pill = [&](int x, int y, int w, int h, int rad, Color c) {
+        it.filled_rectangle(x + rad, y, w - 2 * rad, h, c);
+        it.filled_rectangle(x, y + rad, w, h - 2 * rad, c);
+        it.filled_circle(x + rad, y + rad, rad, c);
+        it.filled_circle(x + w - rad - 1, y + rad, rad, c);
+        it.filled_circle(x + rad, y + h - rad - 1, rad, c);
+        it.filled_circle(x + w - rad - 1, y + h - rad - 1, rad, c);
+      };
 
-        case 1:
-          // Listening
-          it.filled_circle(120, 35, 16, Color(0, 120, 255));
-          it.printf(120, 65, id(font_large),
-                    TextAlign::TOP_CENTER, "LISTENING");
-          break;
+      // Microphone, u = size unit
+      auto mic = [&](int cx, int cy, int u, Color c, Color back) {
+        it.filled_circle(cx, cy, 3 * u, c);
+        it.filled_rectangle(cx - 3 * u - 1, cy - 2 * u, 6 * u + 3, 2 * u, back);
+        it.filled_circle(cx, cy, 3 * u - u / 2 - 1, back);
+        it.filled_rectangle(cx - 3 * u - 1, cy - 3 * u - 1, 6 * u + 3, 3 * u, back);
+        pill(cx - u - u / 2, cy - 4 * u, 3 * u + 1, 5 * u + u / 2, u + u / 2, c);
+        it.filled_rectangle(cx - u / 4, cy + 3 * u, u / 2 + 1, u + 1, c);
+        it.filled_rectangle(cx - u - u / 2, cy + 4 * u, 3 * u + 1, u / 2 + 1, c);
+      };
 
-        case 2:
-          // STT understood the speech
-          it.filled_circle(120, 35, 16, Color(255, 170, 0));
-          it.printf(120, 62, id(font_large),
-                    TextAlign::TOP_CENTER, "HEARD");
+      // Text broken into lines that fit, ending in ... when there's too much
+      auto wrap = [&](const std::string &text, int x, int y, int width, int lines, Color c) -> int {
+        int used = 0;
+        auto wide = [&](const std::string &t) {
+          int x1, y1, w, h;
+          it.get_text_bounds(0, 0, t.c_str(), id(font_text), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          return w > width;
+        };
+        size_t pos = 0;
+        for (int n = 0; n < lines && pos < text.size(); n++) {
+          std::string line;
+          while (pos < text.size()) {
+            size_t end = text.find(' ', pos);
+            if (end == std::string::npos) end = text.size();
+            std::string word = text.substr(pos, end - pos);
+            std::string next = line.empty() ? word : line + " " + word;
+            if (!line.empty() && wide(next)) break;
+            line = next;
+            pos = std::min(end + 1, text.size());
+          }
+          if (n == lines - 1 && pos < text.size()) {
+            while (!line.empty() && wide(line + "...")) {
+              // Drop whole characters, not half of an accented one
+              do { line.pop_back(); } while (!line.empty() && (line.back() & 0xC0) == 0x80);
+            }
+            line += "...";
+          }
+          it.print(x, y + n * 21, id(font_text), c, TextAlign::TOP_LEFT, line.c_str(), bg);
+          used++;
+        }
+        return used;
+      };
 
-          it.printf(120, 100, id(font_small),
-                    TextAlign::TOP_CENTER,
-                    "%s",
-                    id(last_heard).c_str());
-          break;
+      it.fill(bg);
 
-        case 3:
-          // Intent processing
-          it.filled_circle(120, 35, 16, Color(255, 170, 0));
-          it.printf(120, 65, id(font_large),
-                    TextAlign::TOP_CENTER, "THINKING");
-          break;
+      // ---- Top bar: status, battery ----
+      const char *names[] = {"Ready", "Listening", "Heard you", "Thinking", "Answer", "Problem"};
+      const Color colors[] = {green, blue, amber, amber, green, red};
+      const int s = (state < 0 || state > 5) ? 0 : state;
+      const Color accent = (s == 0 && !online) ? red : colors[s];
+      it.filled_circle(13, 14, 4, accent);
+      it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
+               (s == 0 && !online) ? "Not connected" : names[s], bg);
 
-        case 4:
-          // Success
-          it.filled_circle(120, 35, 16, Color(0, 210, 60));
-          it.printf(120, 65, id(font_large),
-                    TextAlign::TOP_CENTER, "OK");
-          break;
-
-        case 5:
-          // Error
-          it.filled_circle(120, 35, 16, Color(230, 30, 30));
-          it.printf(120, 62, id(font_large),
-                    TextAlign::TOP_CENTER, "FAILED");
-
-          it.printf(120, 100, id(font_small),
-                    TextAlign::TOP_CENTER,
-                    "%s",
-                    id(last_error).c_str());
-          break;
+      if (id(battery_level).has_state()) {
+        const int pct = std::max(0, std::min(100, (int) lroundf(id(battery_level).state)));
+        const bool usb = id(plugged_in).state;
+        const Color fill = usb ? green : (pct <= 20 ? red : white);
+        pill(204, 7, 26, 14, 3, dim);
+        pill(206, 9, 22, 10, 1, bg);
+        it.filled_rectangle(231, 11, 2, 6, dim);
+        const int w = std::max(2, pct * 18 / 100);
+        it.filled_rectangle(208, 11, w, 6, fill);
+        it.printf(199, 14, id(font_small), usb ? green : (pct <= 20 ? red : dim), bg,
+                  TextAlign::CENTER_RIGHT, "%d%%", pct);
       }
+
+      if (s == 0) {
+        // Clock
+        auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          char clock[8], date[32];
+          snprintf(clock, sizeof(clock), "%02d:%02d", now.hour, now.minute);
+          now.strftime(date, sizeof(date), "%A, %b %e");
+          it.print(120, 58, id(font_clock), white, TextAlign::CENTER, clock, bg);
+          it.print(120, 90, id(font_small), dim, TextAlign::CENTER, date, bg);
+        } else {
+          it.print(120, 66, id(font_large), white, TextAlign::CENTER, "Starting up", bg);
+        }
+        pill(66, 105, 108, 24, 11, panel);
+        mic(82, 117, 2, blue, panel);
+        it.print(94, 117, id(font_small), white, TextAlign::CENTER_LEFT, "Tap to talk", panel);
+      } else if (s == 1) {
+        // Listening
+        it.filled_circle(120, 66, 35, Color(18, 40, 78));
+        it.filled_circle(120, 66, 28, blue);
+        mic(120, 64, 5, white, blue);
+        it.print(120, 117, id(font_small), dim, TextAlign::CENTER, "Speak, then pause", bg);
+      } else if (s == 2 || s == 3) {
+        // What it heard
+        const int n = wrap(id(last_heard), 22, 33, 208, 3, white);
+        it.filled_rectangle(10, 34, 3, std::max(1, n) * 21, amber);
+        for (int i = 0; i < 3; i++) it.filled_circle(106 + i * 14, 116, 4, s == 3 ? amber : panel);
+      } else if (s == 4) {
+        // The answer
+        const int n = wrap(id(last_reply), 22, 29, 210, 5, white);
+        it.filled_rectangle(10, 30, 3, std::max(1, n) * 20, green);
+      } else {
+        // Something went wrong
+        const std::string code = id(last_error);
+        const char *line = "Something went wrong";
+        if (code == "timeout" || code == "stt-no-text-recognized" || code == "stt-stream-failed") {
+          line = "I didn't catch that";
+        } else if (code.find("intent") == 0) {
+          line = "The AI didn't answer";
+        } else if (code.find("tts") == 0) {
+          line = "No voice for the reply";
+        }
+        it.filled_circle(120, 57, 21, red);
+        it.filled_rectangle(118, 45, 5, 14, white);
+        it.filled_rectangle(118, 63, 5, 5, white);
+        it.print(120, 95, id(font_text), white, TextAlign::CENTER, line, bg);
+        it.print(120, 117, id(font_small), dim, TextAlign::CENTER, code.c_str(), bg);
+      }
+
+# Speaker volume slider in Home Assistant. The stick remembers it.
+number:
+  - platform: template
+    id: speaker_volume
+    name: "Speaker Volume"
+    icon: mdi:volume-high
+    unit_of_measurement: "%"
+    min_value: 40
+    max_value: 85
+    step: 1
+    initial_value: 72
+    restore_value: true
+    optimistic: true
+    on_value:
+      - audio_dac.set_volume:
+          id: es8311_dac
+          volume: !lambda 'return x / 100.0f;'
