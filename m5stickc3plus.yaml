@@ -609,7 +609,7 @@ binary_sensor:
       if (checked == 0 || millis() - checked > 2000) {
         uint8_t raw[2];
         if (id(m5pm1).read_bytes(0x24, raw, 2)) {
-          usb = (raw[0] | ((raw[1] & 0x0F) << 8)) > 4000;
+          usb = (raw[0] | (raw[1] << 8)) > 4000;
         }
         checked = millis();
       }
@@ -988,7 +988,7 @@ sensor:
     lambda: |-
       uint8_t raw[2];
       if (!id(m5pm1).read_bytes(0x22, raw, 2)) return {};
-      const int mv = raw[0] | ((raw[1] & 0x0F) << 8);
+      const int mv = raw[0] | (raw[1] << 8);
       if (mv < 2500) return {};
       if (mv <= 3300) return 0.0f;
       if (mv <= 3500) return (mv - 3300) * 10.0f / 200.0f;
