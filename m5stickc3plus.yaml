@@ -1,14 +1,16 @@
 # Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
 # Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
 # Changes: new screen, battery level, volume slider, longer listening time,
-# hold to talk, button cancels a reply, second-button pages, pick up to
-# turn on, turns off when idle, timers, live games, and no open
+# hold to talk, button cancels a reply, second-button pages, Wi-Fi codes, pick
+# up to turn on, turns off when idle, timers, live games, and no open
 # fallback hotspot.
 # Needs stick_cancel.h in the same folder.
 
 substitutions:
-  name: m5sticks3-voice
-  friendly_name: "M5StickS3 Voice"
+  # For another stick with this firmware, change these two, or leave the file
+  # alone and run:  esphome -s name other -s friendly_name other run <this file>
+  name: voyager1
+  friendly_name: "voyager1"
   # On battery, turn off after this long without use
   idle_seconds: "60"
 
@@ -62,6 +64,10 @@ globals:
     type: std::string
     restore_value: no
     initial_value: '""'
+  - id: wifi_closing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # Timers
   - id: ringing
     type: bool
@@ -332,6 +338,10 @@ esphome:
 
     - priority: -100
       then:
+        - lambda: |-
+            std::string name = "${name}";
+            std::replace(name.begin(), name.end(), '-', '_');
+            id(stick_name).publish_state(name);
         # What turned it on? Bit 5 is the motion sensor.
         - lambda: |-
             uint8_t why = 0;
@@ -407,6 +417,21 @@ api:
               p.loaded = millis();
               if (id(page) == i) id(redraw_idle).execute();
             }
+    - action: show_wifi
+      variables:
+        names: string[]
+        codes: string[]
+        first: int
+      then:
+        - lambda: |-
+            stick::hide_wifi();
+            for (size_t i = 0; i < names.size() && i < codes.size(); i++) {
+              stick::wifi.names.emplace_back(names[i]);
+              stick::wifi.codes.emplace_back(codes[i]);
+            }
+            if (!stick::wifi.names.empty()) stick::pick_wifi(first >= 0 && first < (int) stick::wifi.names.size() ? first : 0);
+            id(page) = 0;
+        - component.update: sticks3_display
     - action: clear_game
       then:
         - lambda: id(game_on) = false;
@@ -712,6 +737,8 @@ script:
     then:
       - lambda: |-
           id(last_used) = millis();
+          id(wifi_closing) = stick::wifi.now >= 0;
+          stick::hide_wifi();
           id(talk_press) = false;
           id(closing) = false;
           id(motion_woke) = false;
@@ -754,7 +781,8 @@ script:
                       id(pressed_at) = millis();
                       id(page) = 0;
                       // An answer is still up: close it. Keep holding to ask something else.
-                      id(closing) = id(va_screen_state) == 4 || id(va_screen_state) == 5;
+                      id(closing) = id(va_screen_state) == 4 || id(va_screen_state) == 5 || id(wifi_closing);
+                      id(wifi_closing) = false;
                       if (id(closing)) {
                         id(cancelled) = true;
                         id(va_screen_state) = 0;
@@ -805,6 +833,22 @@ script:
                 id(last_used) = millis();
                 id(motion_woke) = false;
                 id(unused_wakes) = 0;
+            - if:
+                condition:
+                  lambda: return stick::wifi.now >= 0;
+                then:
+                  # The next network. After the last one, put them away.
+                  - lambda: |-
+                      if (stick::wifi.now + 1 < (int) stick::wifi.names.size()) stick::pick_wifi(stick::wifi.now + 1);
+                      else stick::hide_wifi();
+                  - if:
+                      condition:
+                        lambda: return stick::wifi.now < 0;
+                      then:
+                        - script.execute: close_answer
+                      else:
+                        - component.update: sticks3_display
+                  - script.stop: second_pressed
             - if:
                 condition:
                   lambda: return id(va_screen_state) != 0;
@@ -1138,6 +1182,21 @@ motion:
     address: 0x68
     update_interval: never
 
+# Home Assistant finds every stick that has this, whatever it's called
+text_sensor:
+  - platform: template
+    id: stick_name
+    name: "Stick name"
+    icon: mdi:rocket-launch
+    entity_category: diagnostic
+    update_interval: never
+
+# Only here for its library. The codes are drawn without it, because this part
+# would write them to the log.
+qr_code:
+  - id: unused_qr
+    value: "-"
+
 sensor:
   - platform: template
     id: battery_level
@@ -1178,6 +1237,14 @@ interval:
           }
           if (id(plugged_in).state || id(updating) || !id(auto_off).state) id(last_used) = millis();
           const uint32_t limit = id(motion_woke) ? std::min(25, (int) ${idle_seconds}) : ${idle_seconds};
+          // Codes stay up for two minutes
+          if (stick::wifi.now >= 0) {
+            id(last_used) = millis();
+            if (millis() - stick::wifi.since > 120000) {
+              stick::hide_wifi();
+              id(sticks3_display).update();
+            }
+          }
           if (id(page) != 0 && millis() - id(page_at) > 30000) {
             id(page) = 0;
             id(redraw_idle).execute();
@@ -1314,6 +1381,36 @@ display:
         }
         return used;
       };
+
+      // A Wi-Fi code, also over the spoken answer that came with it
+      if (stick::wifi.now >= 0 && (state == 0 || state == 4) && !id(ringing)) {
+        const auto &w = stick::wifi;
+        it.fill(Color(255, 255, 255));
+        const Color ink(0, 0, 0), grey(90, 98, 115);
+        if (w.size > 0) {
+          const int dot = std::max(1, 135 / (w.size + 4)), side = dot * w.size, top = (135 - side) / 2;
+          for (int i = 0; i < w.size * w.size; i++)
+            if (w.dots[i]) it.filled_rectangle(top + i % w.size * dot, top + i / w.size * dot, dot, dot, ink);
+        } else {
+          it.print(67, 67, id(font_small), ink, TextAlign::CENTER, "Name too long", Color(255, 255, 255));
+        }
+        const std::string &name = w.names[w.now];
+        int x1, y1, tw, th;
+        it.get_text_bounds(0, 0, name.c_str(), id(font_large), TextAlign::TOP_LEFT, &x1, &y1, &tw, &th);
+        if (tw <= 100) {
+          it.print(186, 42, id(font_large), ink, TextAlign::CENTER, name.c_str(), Color(255, 255, 255));
+        } else {
+          // Two smaller lines, split at a space when there is one
+          size_t cut = name.size() > 13 ? name.rfind(' ', 13) : name.size();
+          const size_t skip = cut == std::string::npos ? 0 : 1;
+          if (cut == std::string::npos) cut = 13;
+          it.print(186, 30, id(font_small), ink, TextAlign::CENTER, name.substr(0, cut).c_str(), Color(255, 255, 255));
+          if (cut < name.size()) it.print(186, 47, id(font_small), ink, TextAlign::CENTER, name.substr(cut + skip, 13).c_str(), Color(255, 255, 255));
+        }
+        it.print(186, 68, id(font_small), grey, TextAlign::CENTER, "Scan to join", Color(255, 255, 255));
+        if (w.names.size() > 1) it.printf(186, 108, id(font_small), grey, Color(255, 255, 255), TextAlign::CENTER, "%d of %d", w.now + 1, (int) w.names.size());
+        return;
+      }
 
       it.fill(bg);
 

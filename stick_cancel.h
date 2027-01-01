@@ -8,9 +8,11 @@
 // rest of the old audio until the next question has been understood.
 #pragma once
 #include <cmath>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+#include "qrcodegen.h"
 #include "esphome/components/speaker/speaker.h"
 #include "esphome/components/voice_assistant/voice_assistant.h"
 
@@ -40,6 +42,7 @@ STICK_OPEN(Ended, stream_ended_, bool VoiceAssistant::*)
 STICK_OPEN(SetState, set_state_, void (VoiceAssistant::*)(State, State))
 STICK_OPEN(Signal, signal_stop_, void (VoiceAssistant::*)())
 STICK_OPEN(Clear, clear_buffers_, void (VoiceAssistant::*)(bool))
+STICK_OPEN(StopTimer, cancel_timeout, bool (esphome::Component::*)(uint32_t))
 #undef STICK_OPEN
 
 // Accepts audio and drops it
@@ -69,6 +72,9 @@ inline void cancel(VoiceAssistant *va, Speaker *speaker) {
     (va->*part(Signal{}))();
     (va->*part(SetState{}))(State::IDLE, State::IDLE);
   }
+  // Timers still waiting for the old reply to end would cut off the next question
+  (va->*part(StopTimer{}))(1);  // playback
+  (va->*part(StopTimer{}))(2);  // speaker idle
   va->*part(Output{}) = &sink;
   speaker->stop();
   (va->*part(Clear{}))(true);
@@ -134,6 +140,29 @@ struct Page {
 };
 inline Page pages[] = {{"home", "Ready"}, {"weather", "Weather"}, {"scores", "Scores"}, {"lights", "Lights"}, {"network", "Network"}, {"timers", "Timers"}};
 inline constexpr int PAGES = 6, TIMERS = 5;
+
+// Wi-Fi networks to show as QR codes, sent by Home Assistant. Kept in memory only
+// while they're on screen, and never written to the log.
+struct Wifi {
+  std::vector<std::string> names, codes;
+  std::vector<bool> dots;
+  int now = -1, size = 0;  // now = -1: nothing showing
+  uint32_t since = 0;
+};
+inline Wifi wifi;
+inline void hide_wifi() { wifi = Wifi(); }
+// Works out the code for one network. The buffers are too big for the stack.
+inline void pick_wifi(int which) {
+  wifi.now = which;
+  wifi.size = 0;
+  wifi.since = esphome::millis();
+  auto work = std::make_unique<uint8_t[]>(qrcodegen_BUFFER_LEN_MAX), qr = std::make_unique<uint8_t[]>(qrcodegen_BUFFER_LEN_MAX);
+  if (!qrcodegen_encodeText(wifi.codes[which].c_str(), work.get(), qr.get(), qrcodegen_Ecc_LOW, qrcodegen_VERSION_MIN, 10, qrcodegen_Mask_AUTO, true))
+    return;
+  wifi.size = qrcodegen_getSize(qr.get());
+  wifi.dots.assign(wifi.size * wifi.size, false);
+  for (int i = 0; i < wifi.size * wifi.size; i++) wifi.dots[i] = qrcodegen_getModule(qr.get(), i % wifi.size, i / wifi.size);
+}
 
 // Pick up to turn on. Sets the BMI270 motion sensor to signal the M5PM1 power
 // chip when it moves, and keeps only those two powered. Register values follow
