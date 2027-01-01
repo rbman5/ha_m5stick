@@ -176,6 +176,31 @@ template<typename Chip> bool put(Chip *chip, uint8_t reg, uint8_t clear, uint8_t
   }
   return false;
 }
+// True when it's picked up while dozing: a firm move, or a new angle since it
+// started. Call it often, and with restart = true when the doze begins.
+template<typename Imu> bool picked_up(Imu *imu, bool restart = false) {
+  static uint32_t last = 0;
+  static int16_t first[3], before[3];
+  static int samples = 0, firm = 0;
+  if (restart) { samples = firm = 0; return false; }
+  const uint32_t now = esphome::millis();
+  if (now - last < 150) return false;
+  last = now;
+  uint8_t raw[6];
+  if (imu->is_failed() || !imu->read_bytes(0x0C, raw, 6)) return false;
+  bool moved = false, turned = false;
+  for (int i = 0; i < 3; i++) {
+    const int16_t v = (int16_t) (raw[2 * i] | (raw[2 * i + 1] << 8));
+    if (samples == 0) first[i] = before[i] = v;
+    if (abs(v - before[i]) > 650) moved = true;    // about 80 mg
+    if (abs(v - first[i]) > 1640) turned = true;   // about 12 degrees
+    before[i] = v;
+  }
+  samples++;
+  firm = moved || turned ? firm + 1 : 0;
+  return firm >= 3;  // one knock isn't a pick-up
+}
+
 // True once it has lain still for three seconds. Call it often.
 template<typename Imu> bool is_still(Imu *imu) {
   static uint32_t last = 0;

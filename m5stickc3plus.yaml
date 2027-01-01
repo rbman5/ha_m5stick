@@ -11,8 +11,6 @@ substitutions:
   # alone and run:  esphome -s name other -s friendly_name other run <this file>
   name: voyager1
   friendly_name: "voyager1"
-  # On battery, turn off after this long without use
-  idle_seconds: "60"
 
 globals:
   # Set once the M5PM1 audio rail and amplifier pin are configured
@@ -68,6 +66,20 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Screen off, still connected
+  - id: dozing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Woken from a doze by moving, not used yet
+  - id: bumped
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: last_press
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   # Timers
   - id: ringing
     type: bool
@@ -668,7 +680,7 @@ voice_assistant:
           not:
             voice_assistant.is_running:
         timeout: 30s
-    - delay: 5s
+    - delay: !lambda return id(answer_seconds).state * 1000;
     - if:
         condition:
           not:
@@ -754,8 +766,10 @@ script:
   - id: button_pressed
     mode: restart
     then:
+      - script.execute: wake_up
       - lambda: |-
-          id(last_used) = millis();
+          id(last_used) = id(last_press) = millis();
+          id(bumped) = false;
           id(wifi_closing) = stick::wifi.now >= 0;
           stick::hide_wifi();
           id(talk_press) = false;
@@ -843,6 +857,16 @@ script:
   - id: second_pressed
     mode: restart
     then:
+      # Dozing: this press only wakes it
+      - if:
+          condition:
+            lambda: return id(dozing);
+          then:
+            - lambda: |-
+                id(last_press) = millis();
+                id(bumped) = false;
+            - script.execute: wake_up
+            - script.stop: second_pressed
       - if:
           condition:
             or:
@@ -854,8 +878,8 @@ script:
             - script.execute: button_pressed
           else:
             - lambda: |-
-                id(last_used) = millis();
-                id(motion_woke) = false;
+                id(last_used) = id(last_press) = millis();
+                id(motion_woke) = id(bumped) = false;
                 id(unused_wakes) = 0;
             - if:
                 condition:
@@ -1030,7 +1054,7 @@ script:
       - lambda: id(va_screen_state) = 0;
       - component.update: sticks3_display
       - repeat:
-          count: 45
+          count: !lambda return std::max(1, (int) id(ring_seconds).state / 2);  # about two seconds each
           then:
             - wait_until:
                 condition:
@@ -1102,6 +1126,33 @@ script:
                 id(va_screen_state) = 0;
             - component.update: sticks3_display
 
+  # Screen off but still connected, so it's back at once
+  - id: start_doze
+    mode: single
+    then:
+      - logger.log: "Dozing"
+      - lambda: |-
+          id(dozing) = true;
+          id(bumped) = false;
+          stick::picked_up(id(imu), true);
+          App.set_loop_interval(50);  // less work while nothing is happening
+      - light.turn_off: lcd_backlight
+
+  - id: wake_up
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(dozing);
+          then:
+            - logger.log: "Awake"
+            - lambda: |-
+                id(dozing) = false;
+                id(last_used) = millis();
+                App.set_loop_interval(16);
+            - component.update: sticks3_display
+            - light.turn_on: lcd_backlight
+
   - id: shut_down
     mode: single
     parameters:
@@ -1122,7 +1173,9 @@ script:
       - delay: 3s
       - logger.log: "Still on"
       - lambda: |-
-          id(last_used) = millis();
+          id(last_used) = id(last_press) = millis();
+          id(dozing) = id(motion_woke) = false;
+          App.set_loop_interval(16);
           id(va_screen_state) = 0;
       - light.turn_on: lcd_backlight
       - component.update: sticks3_display
@@ -1132,6 +1185,7 @@ script:
   - id: power_off_now
     mode: single
     then:
+      - script.execute: wake_up
       - script.stop: power_down
       - script.stop: va_listen_timeout
       - script.stop: start_listening
@@ -1179,7 +1233,7 @@ script:
   - id: va_listen_timeout
     mode: restart
     then:
-      - delay: 25s
+      - delay: !lambda return id(listen_seconds).state * 1000;
       - if:
           condition:
             lambda: return id(talk_press);
@@ -1207,16 +1261,15 @@ script:
 # ---------------------------------------------------------
 
 switch:
-  # Only applies on battery. Plugged in, it always stays on.
+  # Off: the screen stays on while charging. It never turns itself off while
+  # plugged in either way.
   - platform: template
-    id: auto_off
-    name: "Turn off when idle"
-    icon: mdi:power-sleep
+    id: doze_plugged
+    name: "Doze while plugged in"
+    icon: mdi:power-plug
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
+    restore_mode: RESTORE_DEFAULT_OFF
     entity_category: config
-    on_turn_on:
-      - lambda: id(last_used) = millis();
 
   - platform: template
     id: pick_up
@@ -1316,32 +1369,56 @@ interval:
   - interval: 1s
     then:
       - lambda: |-
-          // Anything going on counts as being used
-          if (id(va_screen_state) >= 1 && id(va_screen_state) <= 5) id(last_used) = millis();
-          if (id(ringing) || stick::next_timer(id(va)) != nullptr) id(last_used) = millis();
-          if (id(game_on) && id(game_state) == "in") id(last_used) = millis();
-          // A final score stays up for 10 minutes.
-          if (id(game_on) && id(game_state) == "post" && millis() - id(game_since) > 600000) {
+          const uint32_t now = millis();
+          // A final score goes after a while
+          if (id(game_on) && id(game_state) == "post" && now - id(game_since) > id(final_minutes).state * 60000) {
             id(game_on) = false;
             id(redraw_idle).execute();
           }
-          if (id(plugged_in).state || id(updating) || (!id(auto_off).state && !id(motion_woke))) id(last_used) = millis();
-          const uint32_t limit = id(motion_woke) ? std::min(25, (int) ${idle_seconds}) : ${idle_seconds};
-          // Codes stay up for two minutes
-          if (stick::wifi.now >= 0) {
-            id(last_used) = millis();
-            if (millis() - stick::wifi.since > 120000) {
-              stick::hide_wifi();
-              id(sticks3_display).update();
-            }
+          if (stick::wifi.now >= 0 && now - stick::wifi.since > id(wifi_seconds).state * 1000) {
+            stick::hide_wifi();
+            id(sticks3_display).update();
           }
-          if (id(page) != 0 && millis() - id(page_at) > 30000) {
+          if (id(page) != 0 && now - id(page_at) > id(page_seconds).state * 1000) {
             id(page) = 0;
             id(redraw_idle).execute();
           }
-          if (millis() - id(last_used) > limit * 1000 && !id(power_down).is_running()) {
-            id(power_down).execute();
+
+          // Anything going on counts as being used
+          const bool powered = id(plugged_in).state;
+          const bool active = (id(va_screen_state) >= 1 && id(va_screen_state) <= 5) || id(ringing) || stick::next_timer(id(va)) != nullptr ||
+                              (id(game_on) && id(game_state) == "in") || stick::wifi.now >= 0 || id(page) != 0 || id(updating) ||
+                              (powered && !id(doze_plugged).state);
+          if (active) {
+            id(last_used) = id(last_press) = now;
+            id(motion_woke) = id(bumped) = false;
+            if (id(dozing)) id(wake_up).execute();
+            return;
           }
+          if (powered) id(last_press) = now;  // never turns off while plugged in
+          if (id(power_down).is_running() || id(power_off_now).is_running() || id(shut_down).is_running()) return;
+          const uint32_t unused = now - id(last_used), untouched = now - id(last_press);
+          const uint32_t bump = id(bump_seconds).state * 1000, doze = id(doze_seconds).state * 1000, off = id(off_minutes).state * 60000;
+
+          if (id(motion_woke) && !powered) {
+            // Turned on by being moved and not used: off again
+            if (unused > bump) id(power_down).execute();
+          } else if (off > 0 && untouched > off) {
+            if (id(dozing)) id(shut_down).execute(true);
+            else id(power_down).execute();
+          } else if (!id(dozing) && doze > 0 && unused > (id(bumped) ? bump : doze)) {
+            id(start_doze).execute();
+          }
+  # Picked up while dozing?
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            lambda: return id(dozing) && id(pick_up).state && !id(shut_down).is_running() && stick::picked_up(id(imu));
+          then:
+            - logger.log: "Picked up"
+            - lambda: id(bumped) = true;
+            - script.execute: wake_up
 
 time:
   - platform: homeassistant
@@ -1690,6 +1767,124 @@ display:
 
 # Speaker volume slider in Home Assistant. The stick remembers it.
 number:
+  # Timeouts, set on the device's page in Home Assistant and remembered
+  - platform: template
+    id: doze_seconds
+    name: "Doze after"  # 0 = never
+    icon: mdi:sleep
+    unit_of_measurement: s
+    min_value: 0
+    max_value: 3600
+    step: 5
+    initial_value: 60
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: off_minutes
+    name: "Turn off after"  # On battery, since the last press. 0 = never
+    icon: mdi:power-sleep
+    unit_of_measurement: min
+    min_value: 0
+    max_value: 720
+    step: 1
+    initial_value: 30
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: bump_seconds
+    name: "Back to sleep if moved but not used"
+    icon: mdi:vibrate
+    unit_of_measurement: s
+    min_value: 5
+    max_value: 300
+    step: 5
+    initial_value: 25
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: page_seconds
+    name: "Back to home after"  # From the second-button pages
+    icon: mdi:home-clock
+    unit_of_measurement: s
+    min_value: 5
+    max_value: 600
+    step: 5
+    initial_value: 30
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: answer_seconds
+    name: "Answer stays for"  # After it finishes speaking
+    icon: mdi:message-text-clock
+    unit_of_measurement: s
+    min_value: 1
+    max_value: 120
+    step: 1
+    initial_value: 5
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: listen_seconds
+    name: "Longest question"  # Also how long it waits for a reply to start
+    icon: mdi:microphone-message
+    unit_of_measurement: s
+    min_value: 10
+    max_value: 60
+    step: 5
+    initial_value: 25
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: wifi_seconds
+    name: "Wi-Fi code stays for"
+    icon: mdi:qrcode
+    unit_of_measurement: s
+    min_value: 10
+    max_value: 600
+    step: 10
+    initial_value: 120
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: ring_seconds
+    name: "Timer rings for"  # Or until a button is pressed
+    icon: mdi:timer-alert
+    unit_of_measurement: s
+    min_value: 4
+    max_value: 600
+    step: 2
+    initial_value: 90
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
+  - platform: template
+    id: final_minutes
+    name: "Final score stays for"
+    icon: mdi:scoreboard
+    unit_of_measurement: min
+    min_value: 1
+    max_value: 240
+    step: 1
+    initial_value: 10
+    restore_value: true
+    optimistic: true
+    mode: box
+    entity_category: config
   - platform: template
     id: speaker_volume
     name: "Speaker Volume"
