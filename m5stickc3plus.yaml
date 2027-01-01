@@ -71,6 +71,11 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Which way the screen is turned, in degrees. 90 = sideways, button on the right
+  - id: side
+    type: int
+    restore_value: no
+    initial_value: '90'
   # Woken from a doze by moving, not used yet
   - id: bumped
     type: bool
@@ -1138,6 +1143,15 @@ script:
           App.set_loop_interval(50);  // less work while nothing is happening
       - light.turn_off: lcd_backlight
 
+  - id: turn_screen
+    mode: single
+    then:
+      - logger.log:
+          format: "Screen turned to %d degrees"
+          args: ['id(side)']
+      - lambda: id(sticks3_display).set_rotation((display::DisplayRotation) id(side));
+      - component.update: sticks3_display
+
   - id: wake_up
     mode: single
     then:
@@ -1150,6 +1164,11 @@ script:
                 id(dozing) = false;
                 id(last_used) = millis();
                 App.set_loop_interval(16);
+                const int want = stick::screen_side(id(imu), id(screen_way).current_option());
+                if (want >= 0 && want != id(side)) {
+                  id(side) = want;
+                  id(turn_screen).execute();
+                }
             - component.update: sticks3_display
             - light.turn_on: lcd_backlight
 
@@ -1409,6 +1428,23 @@ interval:
           } else if (!id(dozing) && doze > 0 && unused > (id(bumped) ? bump : doze)) {
             id(start_doze).execute();
           }
+  # Turned over? Three readings in a row, so a wobble doesn't flip it
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            lambda: |-
+              static int same = 0, last = -1;
+              if (id(dozing) || id(shut_down).is_running()) { same = 0; return false; }
+              const int want = stick::screen_side(id(imu), id(screen_way).current_option());
+              same = want < 0 || want == id(side) ? 0 : want == last ? same + 1 : 1;
+              last = want;
+              if (same < 3) return false;
+              same = 0;
+              id(side) = want;
+              return true;
+          then:
+            - script.execute: turn_screen
   # Picked up while dozing?
   - interval: 200ms
     then:
@@ -1494,6 +1530,7 @@ display:
       const Color blue(56, 139, 253), amber(255, 176, 32), green(46, 204, 113), red(240, 72, 72);
       const int state = id(va_screen_state);
       const bool online = id(ha_api).is_connected();
+      const bool tall = it.get_height() > it.get_width();  // held upright
 
       // Rounded bar
       auto pill = [&](int x, int y, int w, int h, int rad, Color c) {
@@ -1517,33 +1554,45 @@ display:
       };
 
       // Text broken into lines that fit, ending in ... when there's too much
-      auto wrap = [&](const std::string &text, int x, int y, int width, int lines, Color c) -> int {
+      auto wrap = [&](const std::string &text, int x, int y, int width, int lines, Color c, BaseFont *font = nullptr, int step = 21,
+                      bool middle = false, Color back = Color(8, 11, 20)) -> int {
+        if (font == nullptr) font = id(font_text);
         int used = 0;
         auto wide = [&](const std::string &t) {
           int x1, y1, w, h;
-          it.get_text_bounds(0, 0, t.c_str(), id(font_text), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          it.get_text_bounds(0, 0, t.c_str(), font, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
           return w > width;
+        };
+        // Drops a whole character, not half of an accented one
+        auto shorten = [](std::string &t) {
+          char gone;
+          do { gone = t.back(); t.pop_back(); } while (!t.empty() && (gone & 0xC0) == 0x80);
         };
         size_t pos = 0;
         for (int n = 0; n < lines && pos < text.size(); n++) {
           std::string line;
+          while (pos < text.size() && text[pos] == ' ') pos++;
           while (pos < text.size()) {
             size_t end = text.find(' ', pos);
             if (end == std::string::npos) end = text.size();
             std::string word = text.substr(pos, end - pos);
             std::string next = line.empty() ? word : line + " " + word;
             if (!line.empty() && wide(next)) break;
+            if (wide(next)) {
+              // One word longer than a line: carry on with the rest below
+              while (word.size() > 1 && wide(word)) shorten(word);
+              line = word;
+              pos += std::max<size_t>(1, word.size());
+              break;
+            }
             line = next;
             pos = std::min(end + 1, text.size());
           }
           if (n == lines - 1 && pos < text.size()) {
-            while (!line.empty() && wide(line + "...")) {
-              // Drop whole characters, not half of an accented one
-              do { line.pop_back(); } while (!line.empty() && (line.back() & 0xC0) == 0x80);
-            }
+            while (!line.empty() && wide(line + "...")) shorten(line);
             line += "...";
           }
-          it.print(x, y + n * 21, id(font_text), c, TextAlign::TOP_LEFT, line.c_str(), bg);
+          it.print(middle ? x + width / 2 : x, y + n * step, font, c, middle ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT, line.c_str(), back);
           used++;
         }
         return used;
@@ -1562,6 +1611,13 @@ display:
           it.print(67, 67, id(font_small), ink, TextAlign::CENTER, "Name too long", Color(255, 255, 255));
         }
         const std::string &name = w.names[w.now];
+        if (tall) {
+          // Name and hint below the code
+          const int n = wrap(name, 5, 146, 125, 2, ink, id(font_large), 24, true, Color(255, 255, 255));
+          it.print(67, 156 + n * 24, id(font_small), grey, TextAlign::CENTER, "Scan to join", Color(255, 255, 255));
+          if (w.names.size() > 1) it.printf(67, 229, id(font_small), grey, Color(255, 255, 255), TextAlign::CENTER, "%d of %d", w.now + 1, (int) w.names.size());
+          return;
+        }
         int x1, y1, tw, th;
         it.get_text_bounds(0, 0, name.c_str(), id(font_large), TextAlign::TOP_LEFT, &x1, &y1, &tw, &th);
         if (tw <= 100) {
@@ -1578,6 +1634,13 @@ display:
         if (w.names.size() > 1) it.printf(186, 108, id(font_small), grey, Color(255, 255, 255), TextAlign::CENTER, "%d of %d", w.now + 1, (int) w.names.size());
         return;
       }
+
+      auto problem = [](const std::string &code) -> const char * {
+        if (code == "timeout" || code == "stt-no-text-recognized" || code == "stt-stream-failed") return "I didn't catch that";
+        if (code.find("intent") == 0) return "The AI didn't answer";
+        if (code.find("tts") == 0) return "No voice for the reply";
+        return "Something went wrong";
+      };
 
       it.fill(bg);
 
@@ -1596,6 +1659,158 @@ display:
       else if (shown > 0) { title = stick::pages[shown].title; accent = blue; }
       else if (timer != nullptr) { title = timer->is_active ? "Timer" : "Paused"; accent = amber; }
       else if (game) { title = live ? "Live" : (id(game_state) == "post" ? "Final" : "Up next"); accent = live ? red : dim; }
+      if (tall) {
+        // ---- Held upright: the same screens, stacked ----
+        BaseFont *small = id(font_small), *large = id(font_large), *huge = id(font_clock);
+        const bool show_time = s == 0 && (timer != nullptr || game || shown > 0) && !id(ringing) && online;
+        it.filled_circle(11, 14, 4, accent);
+        it.print(21, 14, small, dim, TextAlign::CENTER_LEFT, s == 0 && !online && !id(ringing) ? "Offline" : title, bg);
+        auto now = id(ha_time).now();
+        if (shown > 0 && shown < stick::TIMERS && stick::pages[shown].big.empty() && !stick::pages[shown].side.empty())
+          it.print(21, 32, small, amber, TextAlign::CENTER_LEFT, stick::pages[shown].side.c_str(), bg);
+        else if (show_time && now.is_valid()) it.printf(21, 32, small, dim, bg, TextAlign::CENTER_LEFT, "%02d:%02d", now.hour, now.minute);
+        if (id(battery_level).has_state()) {
+          const int pct = std::max(0, std::min(100, (int) lroundf(id(battery_level).state)));
+          const bool usb = id(plugged_in).state;
+          pill(99, 7, 26, 14, 3, dim);
+          pill(101, 9, 22, 10, 1, bg);
+          it.filled_rectangle(126, 11, 2, 6, dim);
+          it.filled_rectangle(103, 11, std::max(2, pct * 18 / 100), 6, usb ? green : (pct <= 20 ? red : white));
+          it.printf(127, 32, small, usb ? green : (pct <= 20 ? red : dim), bg, TextAlign::CENTER_RIGHT, "%d%%", pct);
+        }
+
+        if (s == 0 && id(ringing)) {
+          pill(8, 64, 119, 92, 14, amber);
+          const std::string name = id(ring_name).empty() ? "Timer done" : id(ring_name);
+          int x1, y1, w, h;
+          it.get_text_bounds(0, 0, name.c_str(), large, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          wrap(name, 14, w > 107 ? 84 : 97, 107, 2, bg, large, 26, true, amber);
+          it.print(67, 184, small, dim, TextAlign::CENTER, "Press to stop", bg);
+        } else if (shown > 0) {
+          for (int i = 1; i < stick::PAGES; i++) it.filled_circle(67 - stick::PAGES * 5 + i * 10, 233, 2, i == shown ? blue : panel);
+          const auto &info = stick::pages[shown];
+          int y = 50;
+          if (shown == stick::TIMERS) {
+            for (const auto &t : id(va).get_timers()) {
+              if (t.seconds_left == 0 || y > 190) continue;
+              wrap(t.name.empty() ? "Timer" : t.name, 10, y, 115, 1, dim, small, 16);
+              it.printf(10, y + 17, large, white, bg, TextAlign::TOP_LEFT, "%u:%02u:%02u", (unsigned) (t.seconds_left / 3600),
+                        (unsigned) (t.seconds_left / 60 % 60), (unsigned) (t.seconds_left % 60));
+              y += 48;
+            }
+          } else if (info.loaded == 0) {
+            it.print(67, 118, id(font_text), dim, TextAlign::CENTER, online ? "Loading..." : "Not connected", bg);
+          } else if (info.big.empty()) {
+            for (const auto &line : info.lines) {
+              if (line.empty()) continue;
+              const size_t a = line.find('|'), b = a == std::string::npos ? a : line.find('|', a + 1);
+              if (b == std::string::npos) {
+                y += wrap(line, 10, y, 117, 2, white, id(font_text), 20) * 20 + 5;
+                continue;
+              }
+              // Name and change, with the value below
+              const std::string change = line.substr(b + 1);
+              it.print(10, y, small, dim, TextAlign::TOP_LEFT, line.substr(0, a).c_str(), bg);
+              it.print(127, y, small, change[0] == '-' ? red : change[0] == '+' ? green : dim, TextAlign::TOP_RIGHT, change.c_str(), bg);
+              it.print(10, y + 16, large, white, TextAlign::TOP_LEFT, line.substr(a + 1, b - a - 1).c_str(), bg);
+              y += 45;
+            }
+          } else {
+            wrap(info.big, 10, y - 2, 117, 1, white, large);
+            y += 26;
+            y += wrap(info.side, 10, y, 117, 2, dim, small, 17) * 17 + 8;
+            for (int i = 0; i < 3; i++)
+              if (!info.lines[i].empty()) y += wrap(info.lines[i], 10, y, 117, 2, i == 0 ? white : dim, small, 17) * 17 + 5;
+          }
+        } else if (timer != nullptr) {
+          const uint32_t left = timer->seconds_left;
+          const Color c = left <= 10 ? amber : white;
+          if (!timer->name.empty()) wrap(timer->name, 8, 56, 119, 2, dim, small, 17, true);
+          if (left >= 3600) {
+            // Hours and minutes, with the seconds below
+            it.printf(67, 114, huge, c, bg, TextAlign::CENTER, "%u:%02u", (unsigned) (left / 3600), (unsigned) (left / 60 % 60));
+            it.printf(67, 147, large, dim, bg, TextAlign::CENTER, "%02u s", (unsigned) (left % 60));
+          } else {
+            it.printf(67, 120, huge, c, bg, TextAlign::CENTER, "%u:%02u", (unsigned) (left / 60), (unsigned) (left % 60));
+          }
+          pill(10, 168, 115, 8, 3, panel);
+          const int done = timer->total_seconds ? 115 * std::min(left, timer->total_seconds) / timer->total_seconds : 0;
+          if (done >= 8) pill(10, 168, done, 8, 3, amber);
+          int more = -1;
+          for (const auto &t : id(va).get_timers()) if (t.seconds_left > 0) more++;
+          if (id(game_on)) {
+            it.printf(67, 200, small, dim, bg, TextAlign::CENTER, "%s %s", id(away_name).c_str(), id(away_score).c_str());
+            it.printf(67, 218, small, dim, bg, TextAlign::CENTER, "%s %s", id(home_name).c_str(), id(home_score).c_str());
+          } else if (more > 0) {
+            it.printf(67, 200, small, dim, bg, TextAlign::CENTER, "+%d more", more);
+          }
+        } else if (game) {
+          const bool pre = id(game_state) == "pre";
+          const int a = atoi(id(away_score).c_str()), h = atoi(id(home_score).c_str());
+          for (int k = 0; k < 2; k++) {
+            const std::string &team = k ? id(home_name) : id(away_name);
+            const int y = pre ? 72 + k * 54 : 58 + k * 73;
+            it.print(67, y, large, dim, TextAlign::CENTER, team.c_str(), bg);
+            if (!pre) it.print(67, y + 32, huge, (k ? h >= a : a >= h) ? white : dim, TextAlign::CENTER, (k ? id(home_score) : id(away_score)).c_str(), bg);
+            if (live && id(ball) == (k ? "home" : "away")) {
+              // A football before the team that has it
+              int x1, y1, tw, th;
+              it.get_text_bounds(0, 0, team.c_str(), large, TextAlign::TOP_LEFT, &x1, &y1, &tw, &th);
+              const int cx = std::max(9, 67 - tw / 2 - 14);
+              const int half[] = {8, 7, 6, 5, 3};
+              for (int i = -4; i <= 4; i++) it.horizontal_line(cx - half[abs(i)], y + i, half[abs(i)] * 2 + 1, Color(190, 104, 46));
+              it.horizontal_line(cx - 3, y, 7, white);
+              for (int i = -2; i <= 2; i += 2) it.vertical_line(cx + i, y - 1, 3, white);
+            }
+          }
+          if (pre) {
+            it.print(67, 99, small, dim, TextAlign::CENTER, "at", bg);
+            wrap(id(game_status), 6, 158, 123, 2, white, id(font_text), 20, true);
+          } else {
+            wrap(id(game_status), 4, 184, 127, 1, live ? amber : dim, small, 17, true);
+          }
+          wrap(id(game_note), 4, 202, 127, 2, dim, small, 17, true);
+        } else if (s == 0) {
+          if (now.is_valid()) {
+            char date[32];
+            it.printf(67, 92, huge, white, bg, TextAlign::CENTER, "%02d:%02d", now.hour, now.minute);
+            now.strftime(date, sizeof(date), "%A");
+            it.print(67, 130, id(font_text), dim, TextAlign::CENTER, date, bg);
+            now.strftime(date, sizeof(date), "%B");
+            it.printf(67, 151, id(font_text), dim, bg, TextAlign::CENTER, "%s %d", date, now.day_of_month);
+          } else {
+            it.print(67, 110, large, white, TextAlign::CENTER, "Starting up", bg);
+          }
+          pill(9, 196, 116, 24, 11, panel);
+          mic(25, 208, 2, blue, panel);
+          it.print(37, 208, small, white, TextAlign::CENTER_LEFT, "Hold to talk", panel);
+        } else if (s == 1) {
+          it.filled_circle(67, 114, 43, Color(18, 40, 78));
+          it.filled_circle(67, 114, 34, blue);
+          mic(67, 112, 6, white, blue);
+          wrap(id(hands_free) ? "Speak, then pause" : "Let go when you're done", 8, 184, 119, 2, dim, small, 18, true);
+        } else if (s == 2 || s == 3) {
+          const int n = wrap(id(last_heard), 17, 50, 113, 7, white);
+          it.filled_rectangle(7, 51, 3, std::max(1, n) * 21, amber);
+          for (int i = 0; i < 3; i++) it.filled_circle(53 + i * 14, 219, 4, s == 3 ? amber : panel);
+        } else if (s == 4) {
+          const int n = wrap(id(last_reply), 17, 47, 113, 9, white);
+          it.filled_rectangle(7, 48, 3, std::max(1, n) * 21 - 1, green);
+        } else if (s == 6) {
+          it.print(67, 108, large, white, TextAlign::CENTER, "Turning off", bg);
+          it.print(67, 138, small, dim, TextAlign::CENTER, id(power_off_now).is_running() ? "Put it down" : "Press to stay on", bg);
+        } else {
+          const std::string code = id(last_error);
+          it.filled_circle(67, 90, 21, red);
+          it.filled_rectangle(65, 78, 5, 14, white);
+          it.filled_rectangle(65, 96, 5, 5, white);
+          const int n = wrap(problem(code), 8, 126, 119, 3, white, id(font_text), 21, true);
+          wrap(code, 8, 134 + n * 21, 119, 2, dim, small, 17, true);
+        }
+        return;
+      }
+
+      // ---- On its side ----
       it.filled_circle(13, 14, 4, accent);
       it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
                title, bg);
@@ -1750,22 +1965,25 @@ display:
       } else {
         // Something went wrong
         const std::string code = id(last_error);
-        const char *line = "Something went wrong";
-        if (code == "timeout" || code == "stt-no-text-recognized" || code == "stt-stream-failed") {
-          line = "I didn't catch that";
-        } else if (code.find("intent") == 0) {
-          line = "The AI didn't answer";
-        } else if (code.find("tts") == 0) {
-          line = "No voice for the reply";
-        }
         it.filled_circle(120, 57, 21, red);
         it.filled_rectangle(118, 45, 5, 14, white);
         it.filled_rectangle(118, 63, 5, 5, white);
-        it.print(120, 95, id(font_text), white, TextAlign::CENTER, line, bg);
+        it.print(120, 95, id(font_text), white, TextAlign::CENTER, problem(code), bg);
         it.print(120, 117, id(font_small), dim, TextAlign::CENTER, code.c_str(), bg);
       }
 
 # Speaker volume slider in Home Assistant. The stick remembers it.
+select:
+  - platform: template
+    id: screen_way
+    name: "Screen direction"
+    icon: mdi:screen-rotation
+    options: ["Automatic", "Sideways", "Sideways, flipped", "Upright", "Automatic, sideways only"]
+    initial_option: "Automatic"
+    restore_value: true
+    optimistic: true
+    entity_category: config
+
 number:
   # Timeouts, set on the device's page in Home Assistant and remembered
   - platform: template

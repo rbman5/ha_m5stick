@@ -7,6 +7,7 @@
 // question starts. So this ends the session on the stick and throws away the
 // rest of the old audio until the next question has been understood.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -199,6 +200,33 @@ template<typename Imu> bool picked_up(Imu *imu, bool restart = false) {
   samples++;
   firm = moved || turned ? firm + 1 : 0;
   return firm >= 3;  // one knock isn't a pick-up
+}
+
+// Which way up it is, as the screen's rotation in degrees: 90 = on its side with
+// the main button on the right, 270 = button on the left, 0 = upright with the
+// button below the screen, 180 = button above. -1 = can't say (flat, halfway
+// between two or being swung about).
+template<typename Imu> int facing(Imu *imu) {
+  uint8_t raw[6];
+  if (imu->is_failed() || !imu->read_bytes(0x0C, raw, 6)) return -1;
+  int32_t v[3];
+  for (int i = 0; i < 3; i++) v[i] = (int16_t) (raw[2 * i] | (raw[2 * i + 1] << 8));
+  const int32_t total = v[0] * v[0] / 64 + v[1] * v[1] / 64 + v[2] * v[2] / 64;  // 8192 is 1 g
+  if (total < 5734 * 5734 / 64 || total > 10650 * 10650 / 64) return -1;  // not 0.7 to 1.3 g
+  const int32_t x = abs(v[0]), y = abs(v[1]);
+  if (std::max(x, y) < 3460) return -1;  // tipped up less than 25 degrees
+  if (y * 4 > x * 5) return v[1] > 0 ? 90 : 270;
+  if (x * 4 > y * 5) return v[0] < 0 ? 0 : 180;
+  return -1;
+}
+
+// The side the screen should be on, or -1 to leave it
+template<typename Imu> int screen_side(Imu *imu, const std::string &choice) {
+  if (choice == "Sideways") return 90;
+  if (choice == "Sideways, flipped") return 270;
+  if (choice == "Upright") return 0;
+  const int side = facing(imu);
+  return choice == "Automatic, sideways only" && side % 180 == 0 ? -1 : side;
 }
 
 // True once it has lain still for three seconds. Call it often.
