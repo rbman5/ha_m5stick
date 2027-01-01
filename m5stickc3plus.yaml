@@ -432,6 +432,17 @@ api:
             if (!stick::wifi.names.empty()) stick::pick_wifi(first >= 0 && first < (int) stick::wifi.names.size() ? first : 0);
             id(page) = 0;
         - component.update: sticks3_display
+    - action: sleep
+      then:
+        # Let it finish saying so
+        - wait_until:
+            condition:
+              and:
+                - not:
+                    voice_assistant.is_running:
+                - speaker.is_stopped: sticks3_speaker
+            timeout: 20s
+        - script.execute: power_off_now
     - action: clear_game
       then:
         - lambda: id(game_on) = false;
@@ -664,6 +675,7 @@ voice_assistant:
             voice_assistant.is_running:
         then:
           - lambda: |-
+              if (id(power_off_now).is_running()) return;
               id(va_screen_state) = 0;
           - component.update: sticks3_display
 
@@ -695,7 +707,7 @@ binary_sensor:
       - lambda: id(last_used) = millis();
       - component.update: sticks3_display
 
-  # Second button: close an answer, or go to the next page
+  # Second button: close an answer, or go to the next page. Hold to turn off.
   - platform: gpio
     id: second_button
     internal: true
@@ -708,7 +720,14 @@ binary_sensor:
     filters:
       - delayed_on: 20ms
     on_press:
-      - script.execute: second_pressed
+      - script.execute: second_hold
+    on_release:
+      - if:
+          condition:
+            script.is_running: second_hold
+          then:
+            - script.stop: second_hold
+            - script.execute: second_pressed
 
   - platform: gpio
     id: push_to_talk
@@ -755,10 +774,14 @@ script:
             - script.stop: button_pressed
       - if:
           condition:
-            script.is_running: power_down
+            or:
+              - script.is_running: power_down
+              - script.is_running: power_off_now
           then:
             # About to turn off: the button only keeps it on
             - script.stop: power_down
+            - script.stop: power_off_now
+            - light.turn_on: lcd_backlight
             - lambda: id(va_screen_state) = 0;
             - component.update: sticks3_display
           else:
@@ -825,6 +848,7 @@ script:
             or:
               - lambda: return id(ringing);
               - script.is_running: power_down
+              - script.is_running: power_off_now
           then:
             # Same as the main button: silence the timer, or stay on
             - script.execute: button_pressed
@@ -946,7 +970,7 @@ script:
     then:
       - if:
           condition:
-            lambda: return id(va_screen_state) == 6 && (id(ringing) || stick::next_timer(id(va)) != nullptr || (id(game_on) && id(game_state) == "in"));
+            lambda: return id(va_screen_state) == 6 && !id(power_off_now).is_running() && (id(ringing) || stick::next_timer(id(va)) != nullptr || (id(game_on) && id(game_state) == "in"));
           then:
             - script.stop: power_down
             - lambda: id(va_screen_state) = 0;
@@ -1069,22 +1093,88 @@ script:
               - binary_sensor.is_off: plugged_in
               - lambda: return !id(updating);
           then:
-            - logger.log: "Turning off"
-            - light.turn_off: lcd_backlight
-            - delay: 200ms
-            - lambda: |-
-                // Picked up three times without being used (in a bag, say): only the side button wakes it
-                const bool on = id(pick_up).state && id(unused_wakes) < 3;
-                const bool ok = stick::wake_on_motion(id(imu), id(m5pm1), on);
-                ESP_LOGI("power", "Pick up to turn on: %s", !ok ? "FAILED" : on ? "set" : "off");
-                global_preferences->sync();
-            # M5PM1 power chip: shut down
-            - lambda: id(m5pm1).write_byte(0x0C, 0xA1);
+            - script.execute:
+                id: shut_down
+                motion: true
           else:
             - lambda: |-
                 id(last_used) = millis();
                 id(va_screen_state) = 0;
             - component.update: sticks3_display
+
+  - id: shut_down
+    mode: single
+    parameters:
+      motion: bool
+    then:
+      - logger.log: "Turning off"
+      - light.turn_off: lcd_backlight
+      - delay: 200ms
+      - lambda: |-
+          // Picked up three times without being used (in a bag, say): only the side button wakes it
+          const bool on = motion && id(pick_up).state && id(unused_wakes) < 3;
+          const bool ok = stick::wake_on_motion(id(imu), id(m5pm1), on);
+          ESP_LOGI("power", "Pick up to turn on: %s", !ok ? "FAILED" : on ? "set" : "off");
+          global_preferences->sync();
+      # M5PM1 power chip: shut down
+      - lambda: id(m5pm1).write_byte(0x0C, 0xA1);
+      # Normally nothing runs after this. If it's still on, show the screen again.
+      - delay: 3s
+      - logger.log: "Still on"
+      - lambda: |-
+          id(last_used) = millis();
+          id(va_screen_state) = 0;
+      - light.turn_on: lcd_backlight
+      - component.update: sticks3_display
+
+  # Turned off by hand: second button held, or asked to. The screen goes dark, and
+  # it waits to be put down, or the hand holding it would wake it straight away.
+  - id: power_off_now
+    mode: single
+    then:
+      - script.stop: power_down
+      - script.stop: va_listen_timeout
+      - script.stop: start_listening
+      - lambda: |-
+          stick::hide_wifi();
+          id(page) = 0;
+          id(talk_press) = id(closing) = false;
+          if (id(va).is_running()) {
+            id(cancelled) = true;
+            stick::cancel(id(va), id(sticks3_speaker));
+          }
+          id(va_screen_state) = 6;
+      - component.update: sticks3_display
+      - delay: 2s
+      - light.turn_off: lcd_backlight
+      - if:
+          condition:
+            switch.is_on: pick_up
+          then:
+            - wait_until:
+                condition:
+                  lambda: return id(ringing) || stick::is_still(id(imu));
+                timeout: 60s
+      - if:
+          condition:
+            lambda: return id(ringing) || id(updating);
+          then:
+            # A timer went off while it waited
+            - light.turn_on: lcd_backlight
+            - lambda: id(va_screen_state) = 0;
+            - component.update: sticks3_display
+          else:
+            - script.execute:
+                id: shut_down
+                # Never put down, in a pocket say: only the side button wakes it
+                motion: !lambda return stick::is_still(id(imu));
+
+  # A hold turns it off, anything shorter is a normal press
+  - id: second_hold
+    mode: restart
+    then:
+      - delay: 1500ms
+      - script.execute: power_off_now
 
   - id: va_listen_timeout
     mode: restart
@@ -1235,7 +1325,7 @@ interval:
             id(game_on) = false;
             id(redraw_idle).execute();
           }
-          if (id(plugged_in).state || id(updating) || !id(auto_off).state) id(last_used) = millis();
+          if (id(plugged_in).state || id(updating) || (!id(auto_off).state && !id(motion_woke))) id(last_used) = millis();
           const uint32_t limit = id(motion_woke) ? std::min(25, (int) ${idle_seconds}) : ${idle_seconds};
           // Codes stay up for two minutes
           if (stick::wifi.now >= 0) {
@@ -1433,7 +1523,9 @@ display:
       it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
                title, bg);
       auto clock_now = id(ha_time).now();
-      if (s == 0 && (timer != nullptr || game || shown > 0) && !id(ringing) && online && clock_now.is_valid()) {
+      const bool note = shown > 0 && shown < stick::TIMERS && stick::pages[shown].big.empty() && !stick::pages[shown].side.empty();
+      if (note) it.print(128, 14, id(font_small), amber, TextAlign::CENTER, stick::pages[shown].side.c_str(), bg);
+      else if (s == 0 && (timer != nullptr || game || shown > 0) && !id(ringing) && online && clock_now.is_valid()) {
         it.printf(120, 14, id(font_small), dim, bg, TextAlign::CENTER, "%02d:%02d", clock_now.hour, clock_now.minute);
       }
 
@@ -1451,7 +1543,7 @@ display:
       }
 
       if (shown > 0) {
-        for (int i = 0; i < stick::PAGES - 1; i++) it.filled_circle(100 + i * 10, 128, 2, i == shown ? blue : panel);
+        for (int i = 0; i < stick::PAGES - 1; i++) it.filled_circle(125 - stick::PAGES * 5 + i * 10, 128, 2, i == shown ? blue : panel);
       }
 
       if (s == 0 && id(ringing)) {
@@ -1480,7 +1572,20 @@ display:
         if (info.loaded == 0) {
           it.print(120, 70, id(font_text), dim, TextAlign::CENTER, online ? "Loading..." : "Not connected", bg);
         } else if (info.big.empty()) {
-          for (int i = 0; i < 4; i++) fit(14, 41 + i * 22, info.lines[i], id(font_text), white);
+          for (int i = 0; i < 4; i++) {
+            const std::string &line = info.lines[i];
+            const int y = 41 + i * 22;
+            const size_t a = line.find('|'), b = a == std::string::npos ? a : line.find('|', a + 1);
+            if (b == std::string::npos) {
+              fit(14, y, line, id(font_text), white);
+              continue;
+            }
+            // Three columns: name, value and change
+            const std::string change = line.substr(b + 1);
+            it.print(14, y, id(font_text), dim, TextAlign::CENTER_LEFT, line.substr(0, a).c_str(), bg);
+            it.print(156, y, id(font_text), white, TextAlign::CENTER_RIGHT, line.substr(a + 1, b - a - 1).c_str(), bg);
+            it.print(226, y, id(font_text), change[0] == '-' ? red : change[0] == '+' ? green : dim, TextAlign::CENTER_RIGHT, change.c_str(), bg);
+          }
         } else {
           it.print(14, 43, id(font_large), white, TextAlign::CENTER_LEFT, info.big.c_str(), bg);
           it.print(226, 43, id(font_small), dim, TextAlign::CENTER_RIGHT, info.side.c_str(), bg);
@@ -1564,7 +1669,7 @@ display:
       } else if (s == 6) {
         // About to turn off
         it.print(120, 62, id(font_large), white, TextAlign::CENTER, "Turning off", bg);
-        it.print(120, 92, id(font_small), dim, TextAlign::CENTER, "Press to stay on", bg);
+        it.print(120, 92, id(font_small), dim, TextAlign::CENTER, id(power_off_now).is_running() ? "Put it down" : "Press to stay on", bg);
       } else {
         // Something went wrong
         const std::string code = id(last_error);

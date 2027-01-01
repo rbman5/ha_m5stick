@@ -138,8 +138,8 @@ struct Page {
   std::string big, side, lines[4];
   uint32_t loaded = 0;
 };
-inline Page pages[] = {{"home", "Ready"}, {"weather", "Weather"}, {"scores", "Scores"}, {"lights", "Lights"}, {"network", "Network"}, {"timers", "Timers"}};
-inline constexpr int PAGES = 6, TIMERS = 5;
+inline Page pages[] = {{"home", "Ready"}, {"weather", "Weather"}, {"scores", "Scores"}, {"markets", "Markets"}, {"lights", "Lights"}, {"network", "Network"}, {"timers", "Timers"}};
+inline constexpr int PAGES = 7, TIMERS = 6;
 
 // Wi-Fi networks to show as QR codes, sent by Home Assistant. Kept in memory only
 // while they're on screen, and never written to the log.
@@ -175,6 +175,26 @@ template<typename Chip> bool put(Chip *chip, uint8_t reg, uint8_t clear, uint8_t
     esphome::delay(5);
   }
   return false;
+}
+// True once it has lain still for three seconds. Call it often.
+template<typename Imu> bool is_still(Imu *imu) {
+  static uint32_t last = 0;
+  static int16_t before[3];
+  static int calm = 0;
+  const uint32_t now = esphome::millis();
+  if (now - last > 1000) calm = -1;  // starting over
+  else if (now - last < 200) return calm >= 15;
+  last = now;
+  uint8_t raw[6];
+  if (imu->is_failed() || !imu->read_bytes(0x0C, raw, 6)) return false;
+  bool moved = false;
+  for (int i = 0; i < 3; i++) {
+    const int16_t v = (int16_t) (raw[2 * i] | (raw[2 * i + 1] << 8));
+    if (abs(v - before[i]) > 330) moved = true;  // about 40 mg
+    before[i] = v;
+  }
+  calm = moved || calm < 0 ? 0 : calm + 1;
+  return calm >= 15;
 }
 template<typename Imu, typename Power> bool wake_on_motion(Imu *imu, Power *power, bool on) {
   // Off first: GPIO4 wakes nothing, and the sensor isn't powered while off
