@@ -83,6 +83,19 @@ inline void accept_audio(VoiceAssistant *va, Speaker *speaker) {
   va->*part(Output{}) = speaker;
 }
 
+// The button was let go: tell Home Assistant the question is complete. (ESPHome's
+// own voice_assistant.stop would make it throw the question away.)
+inline bool listening(VoiceAssistant *va) { return va->*part(StateNow{}) == State::STREAMING_MICROPHONE; }
+inline void finish_question(VoiceAssistant *va) {
+  auto *api = va->get_api_connection();
+  if (!listening(va) || api == nullptr)
+    return;
+  esphome::api::VoiceAssistantAudio end;
+  end.end = true;
+  api->send_message(end);
+  (va->*part(SetState{}))(State::STOP_MICROPHONE, State::AWAITING_RESPONSE);
+}
+
 // A short tune: pairs of pitch (0 = silence) and length in milliseconds
 inline std::vector<uint8_t> tune(std::initializer_list<std::pair<int, int>> notes) {
   std::vector<uint8_t> out;

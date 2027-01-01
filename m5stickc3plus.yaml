@@ -1,7 +1,7 @@
 # Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
 # Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
 # Changes: new screen, battery level, volume slider, longer listening time,
-# button cancels a reply, turns off when idle, timers, live games, and no open
+# hold to talk, button cancels a reply, turns off when idle, timers, live games, and no open
 # fallback hotspot.
 # Needs stick_cancel.h in the same folder.
 
@@ -22,6 +22,19 @@ globals:
     type: bool
     restore_value: no
     initial_value: "false"
+  # The talk button: held, or tapped to end at a pause
+  - id: talk_press
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: hands_free
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: pressed_at
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   # Timers
   - id: ringing
     type: bool
@@ -642,13 +655,15 @@ binary_sensor:
       - script.execute: button_pressed
 
     on_release:
-      - logger.log: "PTT released"
+      - script.execute: button_released
 
 script:
   - id: button_pressed
     mode: restart
     then:
-      - lambda: id(last_used) = millis();
+      - lambda: |-
+          id(last_used) = millis();
+          id(talk_press) = false;
       - if:
           condition:
             lambda: return id(ringing);
@@ -681,7 +696,64 @@ script:
                       id(va_screen_state) = 0;
                   - component.update: sticks3_display
                 else:
+                  - lambda: |-
+                      id(talk_press) = true;
+                      id(hands_free) = false;
+                      id(pressed_at) = millis();
                   - script.execute: start_listening
+
+  # Let go after holding: the question is complete. Let go at once (a tap): start
+  # again hands-free, where a pause ends the question.
+  - id: button_released
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return id(talk_press);
+          then:
+            - if:
+                condition:
+                  lambda: return millis() - id(pressed_at) < 400;
+                then:
+                  - lambda: |-
+                      id(talk_press) = false;
+                      id(hands_free) = true;
+                  - if:
+                      condition:
+                        voice_assistant.is_running:
+                      then:
+                        - logger.log: "Button: tapped, hands-free"
+                        - lambda: |-
+                            id(cancelled) = true;
+                            stick::cancel(id(va), id(sticks3_speaker));
+                        - script.stop: start_listening
+                        - script.execute: start_listening
+                else:
+                  - script.execute: finish_question
+
+  - id: finish_question
+    mode: single
+    then:
+      - lambda: id(talk_press) = false;
+      - script.stop: start_listening
+      # Normally listening already. This covers a slow connection.
+      - wait_until:
+          condition:
+            lambda: return stick::listening(id(va)) || !id(va)->is_running() || id(va_screen_state) > 1;
+          timeout: 3s
+      # Keep the end of the last word
+      - delay: 200ms
+      - if:
+          condition:
+            lambda: return stick::listening(id(va)) && !id(cancelled);
+          then:
+            - logger.log: "Button: question finished"
+            - lambda: |-
+                stick::finish_question(id(va));
+                id(last_heard) = "";
+                id(va_screen_state) = 3;
+            - component.update: sticks3_display
+            - script.execute: va_listen_timeout
 
   # Redraws the clock, timer or game, but never over a conversation
   - id: redraw_idle
@@ -794,8 +866,7 @@ script:
           then:
             - logger.log: "Button: listening"
             - lambda: id(cancelled) = false;
-            - voice_assistant.start:
-                silence_detection: true
+            - lambda: id(va)->request_start(false, id(hands_free));
             - script.execute: va_listen_timeout
           else:
             - logger.log: "Button: not ready, muted or not connected"
@@ -828,7 +899,13 @@ script:
     mode: restart
     then:
       - delay: 25s
-
+      - if:
+          condition:
+            lambda: return id(talk_press);
+          then:
+            # Held for a very long time: send what there is
+            - script.execute: finish_question
+            - script.stop: va_listen_timeout
       - if:
           condition:
             voice_assistant.is_running:
@@ -1155,15 +1232,15 @@ display:
         } else {
           it.print(120, 66, id(font_large), white, TextAlign::CENTER, "Starting up", bg);
         }
-        pill(66, 105, 108, 24, 11, panel);
-        mic(82, 117, 2, blue, panel);
-        it.print(94, 117, id(font_small), white, TextAlign::CENTER_LEFT, "Tap to talk", panel);
+        pill(62, 105, 116, 24, 11, panel);
+        mic(78, 117, 2, blue, panel);
+        it.print(90, 117, id(font_small), white, TextAlign::CENTER_LEFT, "Hold to talk", panel);
       } else if (s == 1) {
         // Listening
         it.filled_circle(120, 66, 35, Color(18, 40, 78));
         it.filled_circle(120, 66, 28, blue);
         mic(120, 64, 5, white, blue);
-        it.print(120, 117, id(font_small), dim, TextAlign::CENTER, "Speak, then pause", bg);
+        it.print(120, 117, id(font_small), dim, TextAlign::CENTER, id(hands_free) ? "Speak, then pause" : "Let go when you're done", bg);
       } else if (s == 2 || s == 3) {
         // What it heard
         const int n = wrap(id(last_heard), 22, 33, 208, 3, white);
