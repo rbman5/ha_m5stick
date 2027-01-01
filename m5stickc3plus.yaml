@@ -1,15 +1,32 @@
 # Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
 # Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
 # Changes: new screen, battery level, volume slider, longer listening time,
-# and no open fallback hotspot.
+# button cancels a reply, turns off when idle, and no open fallback hotspot.
+# Needs stick_cancel.h in the same folder.
 
 substitutions:
   name: m5sticks3-voice
   friendly_name: "M5StickS3 Voice"
+  # On battery, turn off after this long without use
+  idle_seconds: "60"
 
 globals:
   # Set once the M5PM1 audio rail and amplifier pin are configured
   - id: pm1_amp_ready
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # Set when you cancel, so late answers to the old question are ignored
+  - id: cancelled
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # When the stick was last used, in milliseconds since it started
+  - id: last_used
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: updating
     type: bool
     restore_value: no
     initial_value: "false"
@@ -35,6 +52,8 @@ globals:
 
 esphome:
   name: ${name}
+  includes:
+    - stick_cancel.h
   friendly_name: ${friendly_name}
   on_boot:
     # I2C itself starts at priority 1000.
@@ -243,6 +262,10 @@ api:
 ota:
   - platform: esphome
     encryption:
+    on_begin:
+      - globals.set: { id: updating, value: "true" }
+    on_error:
+      - globals.set: { id: updating, value: "false" }
 
 wifi:
   ssid: !secret wifi_ssid
@@ -378,23 +401,28 @@ voice_assistant:
 
   on_listening:
     - lambda: |-
+        if (id(cancelled)) return;
         id(va_screen_state) = 1;
     - component.update: sticks3_display
 
   on_stt_end:
     - script.stop: va_listen_timeout
     - lambda: |-
+        if (id(cancelled)) return;
+        stick::accept_audio(id(va), id(sticks3_speaker));
         id(last_heard) = x;
         id(va_screen_state) = 2;
     - component.update: sticks3_display
 
   on_intent_start:
     - lambda: |-
+        if (id(cancelled)) return;
         id(va_screen_state) = 3;
     - component.update: sticks3_display
 
   on_tts_start:
     - lambda: |-
+        if (id(cancelled)) return;
         id(last_reply) = x;
         id(va_screen_state) = 4;
     - component.update: sticks3_display
@@ -402,6 +430,7 @@ voice_assistant:
   on_error:
     - script.stop: va_listen_timeout
     - lambda: |-
+        if (id(cancelled)) return;
         id(last_error) = code;
         id(va_screen_state) = 5;
     - component.update: sticks3_display
@@ -450,6 +479,7 @@ binary_sensor:
       }
       return usb;
     on_state:
+      - lambda: id(last_used) = millis();
       - component.update: sticks3_display
 
   - platform: gpio
@@ -468,54 +498,97 @@ binary_sensor:
       - delayed_off: 20ms
 
     on_press:
-      - if:
-          condition:
-            switch.is_on: microphone_mute
-          then:
-            - logger.log: "Microphone muted - PTT ignored"
-          else:
-            - if:
-                condition:
-                  voice_assistant.is_running:
-                then:
-                  - logger.log: "VA busy - requesting stop and waiting for audio to finish"
-                  - voice_assistant.stop:
-
-            # In ESPHome 2026.9.0, stop does not interrupt RESPONSE_FINISHED.
-            # Allow buffered audio plus the speaker's 3s idle timeout to finish.
-            # This resumes as soon as both are ready; it is not a fixed delay.
-            - wait_until:
-                condition:
-                  and:
-                    - not:
-                        voice_assistant.is_running:
-                    - speaker.is_stopped: sticks3_speaker
-                timeout: 6s
-
-            - if:
-                condition:
-                  and:
-                    - not:
-                        voice_assistant.is_running:
-                    - speaker.is_stopped: sticks3_speaker
-                    # Mute or connection state may change while waiting.
-                    - switch.is_off: microphone_mute
-                    - voice_assistant.connected:
-                then:
-                  - logger.log: "PTT pressed - starting fresh session"
-
-                  - voice_assistant.start:
-                      silence_detection: true
-
-                  - script.execute: va_listen_timeout
-
-                else:
-                  - logger.log: "PTT start skipped - still busy, muted, or disconnected"
+      - script.execute: button_pressed
 
     on_release:
       - logger.log: "PTT released"
 
 script:
+  - id: button_pressed
+    mode: restart
+    then:
+      - lambda: id(last_used) = millis();
+      - if:
+          condition:
+            script.is_running: power_down
+          then:
+            # About to turn off: the button only keeps it on
+            - script.stop: power_down
+            - lambda: id(va_screen_state) = 0;
+            - component.update: sticks3_display
+          else:
+            - if:
+                condition:
+                  lambda: return !id(cancelled) && stick::busy(id(va), id(sticks3_speaker));
+                then:
+                  # Listening, thinking or talking: stop all of it
+                  - logger.log: "Button: cancelled"
+                  - script.stop: va_listen_timeout
+                  - lambda: |-
+                      id(cancelled) = true;
+                      stick::cancel(id(va), id(sticks3_speaker));
+                      id(va_screen_state) = 0;
+                  - component.update: sticks3_display
+                else:
+                  - script.execute: start_listening
+
+  - id: start_listening
+    mode: single
+    then:
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - lambda: stick::cancel(id(va), id(sticks3_speaker));
+      # The mic and speaker share pins, so the speaker has to be off first
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          timeout: 4s
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+              - switch.is_off: microphone_mute
+              - voice_assistant.connected:
+          then:
+            - logger.log: "Button: listening"
+            - lambda: id(cancelled) = false;
+            - voice_assistant.start:
+                silence_detection: true
+            - script.execute: va_listen_timeout
+          else:
+            - logger.log: "Button: not ready, muted or not connected"
+
+  # Five seconds' warning, then off. Click the side button to turn it back on.
+  - id: power_down
+    mode: single
+    then:
+      - lambda: id(va_screen_state) = 6;
+      - component.update: sticks3_display
+      - delay: 5s
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_off: plugged_in
+              - lambda: return !id(updating);
+          then:
+            - logger.log: "Turning off"
+            - light.turn_off: lcd_backlight
+            - delay: 200ms
+            # M5PM1 power chip: shut down
+            - lambda: id(m5pm1).write_byte(0x0C, 0xA1);
+          else:
+            - lambda: |-
+                id(last_used) = millis();
+                id(va_screen_state) = 0;
+            - component.update: sticks3_display
+
   - id: va_listen_timeout
     mode: restart
     then:
@@ -526,26 +599,32 @@ script:
             voice_assistant.is_running:
           then:
             - logger.log: "Voice listening timeout - resetting"
-            - voice_assistant.stop:
             - lambda: |-
+                id(cancelled) = true;
+                stick::cancel(id(va), id(sticks3_speaker));
                 id(last_error) = "timeout";
                 id(va_screen_state) = 5;
             - component.update: sticks3_display
             - delay: 1500ms
-            - if:
-                condition:
-                  not:
-                    voice_assistant.is_running:
-                then:
-                  - lambda: |-
-                      id(va_screen_state) = 0;
-                  - component.update: sticks3_display
+            - lambda: if (id(va_screen_state) == 5) id(va_screen_state) = 0;
+            - component.update: sticks3_display
 
 # ---------------------------------------------------------
 # MUTE CONTROL
 # ---------------------------------------------------------
 
 switch:
+  # Only applies on battery. Plugged in, it always stays on.
+  - platform: template
+    id: auto_off
+    name: "Turn off when idle"
+    icon: mdi:power-sleep
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    on_turn_on:
+      - lambda: id(last_used) = millis();
+
   - platform: template
     id: microphone_mute
     name: "Microphone Mute"
@@ -601,6 +680,17 @@ sensor:
       - sliding_window_moving_average:
           window_size: 4
           send_every: 1
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          // Anything going on counts as being used
+          if (id(va_screen_state) >= 1 && id(va_screen_state) <= 5) id(last_used) = millis();
+          if (id(plugged_in).state || id(updating) || !id(auto_off).state) id(last_used) = millis();
+          if (millis() - id(last_used) > ${idle_seconds} * 1000 && !id(power_down).is_running()) {
+            id(power_down).execute();
+          }
 
 time:
   - platform: homeassistant
@@ -730,9 +820,9 @@ display:
       it.fill(bg);
 
       // ---- Top bar: status, battery ----
-      const char *names[] = {"Ready", "Listening", "Heard you", "Thinking", "Answer", "Problem"};
-      const Color colors[] = {green, blue, amber, amber, green, red};
-      const int s = (state < 0 || state > 5) ? 0 : state;
+      const char *names[] = {"Ready", "Listening", "Heard you", "Thinking", "Answer", "Problem", "Idle"};
+      const Color colors[] = {green, blue, amber, amber, green, red, amber};
+      const int s = (state < 0 || state > 6) ? 0 : state;
       const Color accent = (s == 0 && !online) ? red : colors[s];
       it.filled_circle(13, 14, 4, accent);
       it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
@@ -781,6 +871,10 @@ display:
         // The answer
         const int n = wrap(id(last_reply), 22, 29, 210, 5, white);
         it.filled_rectangle(10, 30, 3, std::max(1, n) * 20, green);
+      } else if (s == 6) {
+        // About to turn off
+        it.print(120, 62, id(font_large), white, TextAlign::CENTER, "Turning off", bg);
+        it.print(120, 92, id(font_small), dim, TextAlign::CENTER, "Press to stay on", bg);
       } else {
         // Something went wrong
         const std::string code = id(last_error);
