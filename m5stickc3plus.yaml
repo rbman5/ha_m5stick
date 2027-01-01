@@ -1,7 +1,8 @@
 # Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
 # Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
 # Changes: new screen, battery level, volume slider, longer listening time,
-# hold to talk, button cancels a reply, turns off when idle, timers, live games, and no open
+# hold to talk, button cancels a reply, second-button pages, pick up to
+# turn on, turns off when idle, timers, live games, and no open
 # fallback hotspot.
 # Needs stick_cancel.h in the same folder.
 
@@ -35,6 +36,32 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
+  # Second-button page, 0 = home
+  - id: page
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: page_at
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: closing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Turned on by being picked up, and how many times in a row that wasn't followed by use
+  - id: motion_woke
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: unused_wakes
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: ball
+    type: std::string
+    restore_value: no
+    initial_value: '""'
   # Timers
   - id: ringing
     type: bool
@@ -54,10 +81,6 @@ globals:
     initial_value: '0'
   # The game being followed, sent by Home Assistant
   - id: game_on
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: game_hidden
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -309,6 +332,14 @@ esphome:
 
     - priority: -100
       then:
+        # What turned it on? Bit 5 is the motion sensor.
+        - lambda: |-
+            uint8_t why = 0;
+            id(m5pm1).read_bytes(0x05, &why, 1);
+            id(m5pm1).write_byte(0x05, 0);
+            id(motion_woke) = (why & 0x20) && !(why & 0x04);
+            id(unused_wakes) = id(motion_woke) ? id(unused_wakes) + 1 : 0;
+            ESP_LOGI("power", "Turned on by 0x%02X%s", why, id(motion_woke) ? " (picked up)" : "");
         - audio_dac.set_volume:
             id: es8311_dac
             volume: !lambda 'return id(speaker_volume).state / 100.0f;'
@@ -335,6 +366,7 @@ api:
         note: string
         state: string   # pre, in or post
         event: string   # us, them, final or empty
+        has_ball: string   # away, home or empty
       then:
         - lambda: |-
             id(away_name) = away;
@@ -346,7 +378,8 @@ api:
             if (!id(game_on) || id(game_state) != state) id(game_since) = millis();
             id(game_state) = state;
             id(game_on) = true;
-            if (!event.empty()) id(game_hidden) = false;
+            id(ball) = has_ball;
+            if (!event.empty()) id(page) = 0;
         - script.execute: redraw_idle
         - if:
             condition:
@@ -355,6 +388,25 @@ api:
               - script.execute:
                   id: play_tune
                   which: !lambda 'return event == "us" ? 1 : (event == "them" ? 2 : 3);'
+    - action: show_page
+      variables:
+        page_id: string
+        big: string
+        side: string
+        line1: string
+        line2: string
+        line3: string
+        line4: string
+      then:
+        - lambda: |-
+            for (int i = 1; i < stick::TIMERS; i++) {
+              auto &p = stick::pages[i];
+              if (page_id != p.id) continue;
+              p.big = big; p.side = side;
+              p.lines[0] = line1; p.lines[1] = line2; p.lines[2] = line3; p.lines[3] = line4;
+              p.loaded = millis();
+              if (id(page) == i) id(redraw_idle).execute();
+            }
     - action: clear_game
       then:
         - lambda: id(game_on) = false;
@@ -508,7 +560,7 @@ voice_assistant:
 
   on_listening:
     - lambda: |-
-        if (id(cancelled)) return;
+        if (id(cancelled) || id(closing)) return;
         id(va_screen_state) = 1;
     - component.update: sticks3_display
 
@@ -618,7 +670,7 @@ binary_sensor:
       - lambda: id(last_used) = millis();
       - component.update: sticks3_display
 
-  # Second button: switch between the game and the clock
+  # Second button: close an answer, or go to the next page
   - platform: gpio
     id: second_button
     internal: true
@@ -631,10 +683,7 @@ binary_sensor:
     filters:
       - delayed_on: 20ms
     on_press:
-      - lambda: |-
-          id(last_used) = millis();
-          id(game_hidden) = !id(game_hidden);
-      - script.execute: redraw_idle
+      - script.execute: second_pressed
 
   - platform: gpio
     id: push_to_talk
@@ -664,6 +713,9 @@ script:
       - lambda: |-
           id(last_used) = millis();
           id(talk_press) = false;
+          id(closing) = false;
+          id(motion_woke) = false;
+          id(unused_wakes) = 0;
       - if:
           condition:
             lambda: return id(ringing);
@@ -685,9 +737,9 @@ script:
           else:
             - if:
                 condition:
-                  lambda: return !id(cancelled) && stick::busy(id(va), id(sticks3_speaker));
+                  lambda: return !id(cancelled) && id(va_screen_state) != 4 && stick::busy(id(va), id(sticks3_speaker));
                 then:
-                  # Listening, thinking or talking: stop all of it
+                  # Listening or thinking: stop it
                   - logger.log: "Button: cancelled"
                   - script.stop: va_listen_timeout
                   - lambda: |-
@@ -700,7 +752,90 @@ script:
                       id(talk_press) = true;
                       id(hands_free) = false;
                       id(pressed_at) = millis();
+                      id(page) = 0;
+                      // An answer is still up: close it. Keep holding to ask something else.
+                      id(closing) = id(va_screen_state) == 4 || id(va_screen_state) == 5;
+                      if (id(closing)) {
+                        id(cancelled) = true;
+                        id(va_screen_state) = 0;
+                        id(still_holding).execute();
+                      }
+                  - component.update: sticks3_display
                   - script.execute: start_listening
+
+  - id: still_holding
+    mode: restart
+    then:
+      - delay: 400ms
+      - if:
+          condition:
+            lambda: return id(talk_press) && id(closing);
+          then:
+            - lambda: |-
+                id(closing) = false;
+                if (stick::listening(id(va)) && id(va_screen_state) == 0) id(va_screen_state) = 1;
+            - component.update: sticks3_display
+
+  - id: close_answer
+    mode: restart
+    then:
+      - logger.log: "Button: closed"
+      - script.stop: va_listen_timeout
+      - script.stop: start_listening
+      - lambda: |-
+          id(cancelled) = true;
+          id(talk_press) = id(closing) = false;
+          if (id(va).is_running()) stick::cancel(id(va), id(sticks3_speaker));
+          id(va_screen_state) = 0;
+      - component.update: sticks3_display
+
+  - id: second_pressed
+    mode: restart
+    then:
+      - if:
+          condition:
+            or:
+              - lambda: return id(ringing);
+              - script.is_running: power_down
+          then:
+            # Same as the main button: silence the timer, or stay on
+            - script.execute: button_pressed
+          else:
+            - lambda: |-
+                id(last_used) = millis();
+                id(motion_woke) = false;
+                id(unused_wakes) = 0;
+            - if:
+                condition:
+                  lambda: return id(va_screen_state) != 0;
+                then:
+                  - script.execute: close_answer
+                else:
+                  - lambda: |-
+                      int running = 0;
+                      for (const auto &t : id(va).get_timers()) if (t.seconds_left > 0) running++;
+                      // Timers only get a page when home can't show them all
+                      const int last = running > 1 || (running == 1 && id(game_on)) ? stick::PAGES : stick::PAGES - 1;
+                      id(page) = (id(page) + 1) % last;
+                      id(page_at) = millis();
+                  - script.execute: redraw_idle
+                  - script.execute: load_page
+
+  # Flicking past a page doesn't load it
+  - id: load_page
+    mode: restart
+    then:
+      - delay: 300ms
+      - if:
+          condition:
+            lambda: |-
+              const auto &p = stick::pages[id(page)];
+              return id(page) > 0 && id(page) < stick::TIMERS && (p.loaded == 0 || millis() - p.loaded > 20000);
+          then:
+            - homeassistant.event:
+                event: esphome.stick_page
+                data:
+                  page: !lambda 'return std::string(stick::pages[id(page)].id);'
 
   # Let go after holding: the question is complete. Let go at once (a tap): start
   # again hands-free, where a pause ends the question.
@@ -715,6 +850,12 @@ script:
                 condition:
                   lambda: return millis() - id(pressed_at) < 400;
                 then:
+                  - if:
+                      condition:
+                        lambda: return id(closing);
+                      then:
+                        - script.execute: close_answer
+                        - script.stop: button_released
                   - lambda: |-
                       id(talk_press) = false;
                       id(hands_free) = true;
@@ -793,7 +934,7 @@ script:
                 timeout: 2s
             - lambda: |-
                 if (which == 1) stick::sound(id(sticks3_speaker), stick::tune({{784, 110}, {988, 110}, {1175, 260}}));
-                else if (which == 2) stick::sound(id(sticks3_speaker), stick::tune({{392, 160}, {330, 260}}));
+                else if (which == 2) stick::sound(id(sticks3_speaker), stick::tune({{1175, 130}, {988, 130}, {784, 340}}));
                 else stick::sound(id(sticks3_speaker), stick::tune({{784, 150}, {0, 60}, {784, 150}, {0, 60}, {1047, 350}}));
                 id(sticks3_speaker)->finish();
 
@@ -887,6 +1028,12 @@ script:
             - logger.log: "Turning off"
             - light.turn_off: lcd_backlight
             - delay: 200ms
+            - lambda: |-
+                // Picked up three times without being used (in a bag, say): only the side button wakes it
+                const bool on = id(pick_up).state && id(unused_wakes) < 3;
+                const bool ok = stick::wake_on_motion(id(imu), id(m5pm1), on);
+                ESP_LOGI("power", "Pick up to turn on: %s", !ok ? "FAILED" : on ? "set" : "off");
+                global_preferences->sync();
             # M5PM1 power chip: shut down
             - lambda: id(m5pm1).write_byte(0x0C, 0xA1);
           else:
@@ -938,6 +1085,13 @@ switch:
       - lambda: id(last_used) = millis();
 
   - platform: template
+    id: pick_up
+    name: "Pick up to turn on"
+    icon: mdi:hand-back-right
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
     id: game_sounds
     name: "Game sounds"
     icon: mdi:bullhorn
@@ -975,6 +1129,14 @@ light:
 # BATTERY
 # Percentages follow M5Stack's own voltage curve.
 # ---------------------------------------------------------
+
+# Motion sensor, only used to turn on when picked up
+motion:
+  - platform: bmi270
+    id: imu
+    i2c_id: internal_i2c
+    address: 0x68
+    update_interval: never
 
 sensor:
   - platform: template
@@ -1015,7 +1177,12 @@ interval:
             id(redraw_idle).execute();
           }
           if (id(plugged_in).state || id(updating) || !id(auto_off).state) id(last_used) = millis();
-          if (millis() - id(last_used) > ${idle_seconds} * 1000 && !id(power_down).is_running()) {
+          const uint32_t limit = id(motion_woke) ? std::min(25, (int) ${idle_seconds}) : ${idle_seconds};
+          if (id(page) != 0 && millis() - id(page_at) > 30000) {
+            id(page) = 0;
+            id(redraw_idle).execute();
+          }
+          if (millis() - id(last_used) > limit * 1000 && !id(power_down).is_running()) {
             id(power_down).execute();
           }
 
@@ -1045,6 +1212,8 @@ font:
     id: font_large
     size: 22
     bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
 
   - file: "gfonts://Roboto"
     id: font_text
@@ -1057,6 +1226,8 @@ font:
     id: font_small
     size: 14
     bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
 
 display:
   - platform: mipi_spi
@@ -1150,20 +1321,22 @@ display:
       const char *names[] = {"Ready", "Listening", "Heard you", "Thinking", "Answer", "Problem", "Idle"};
       const Color colors[] = {green, blue, amber, amber, green, red, amber};
       const int s = (state < 0 || state > 6) ? 0 : state;
-      const auto *timer = s == 0 ? stick::next_timer(id(va)) : nullptr;
-      const bool game = s == 0 && id(game_on) && !id(game_hidden);
+      const int shown = s == 0 && !id(ringing) ? id(page) : 0;
+      const auto *timer = s == 0 && shown == 0 ? stick::next_timer(id(va)) : nullptr;
+      const bool game = s == 0 && shown == 0 && id(game_on);
       const bool live = id(game_state) == "in";
       const char *title = names[s];
       Color accent = colors[s];
       if (s == 0 && id(ringing)) { title = "Time's up"; accent = amber; }
       else if (s == 0 && !online) { title = "Not connected"; accent = red; }
+      else if (shown > 0) { title = stick::pages[shown].title; accent = blue; }
       else if (timer != nullptr) { title = timer->is_active ? "Timer" : "Paused"; accent = amber; }
       else if (game) { title = live ? "Live" : (id(game_state) == "post" ? "Final" : "Up next"); accent = live ? red : dim; }
       it.filled_circle(13, 14, 4, accent);
       it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
                title, bg);
       auto clock_now = id(ha_time).now();
-      if (s == 0 && (timer != nullptr || game) && !id(ringing) && online && clock_now.is_valid()) {
+      if (s == 0 && (timer != nullptr || game || shown > 0) && !id(ringing) && online && clock_now.is_valid()) {
         it.printf(120, 14, id(font_small), dim, bg, TextAlign::CENTER, "%02d:%02d", clock_now.hour, clock_now.minute);
       }
 
@@ -1180,12 +1353,42 @@ display:
                   TextAlign::CENTER_RIGHT, "%d%%", pct);
       }
 
+      if (shown > 0) {
+        for (int i = 0; i < stick::PAGES - 1; i++) it.filled_circle(100 + i * 10, 128, 2, i == shown ? blue : panel);
+      }
+
       if (s == 0 && id(ringing)) {
         // Timer finished
         pill(20, 34, 200, 66, 14, amber);
         it.print(120, 67, id(font_large), bg, TextAlign::CENTER,
                  id(ring_name).empty() ? "Timer done" : id(ring_name).substr(0, 16).c_str(), amber);
         it.print(120, 117, id(font_small), dim, TextAlign::CENTER, "Press to stop", bg);
+      } else if (shown == stick::TIMERS) {
+        int y = 44;
+        for (const auto &t : id(va).get_timers()) {
+          if (t.seconds_left == 0 || y > 110) continue;
+          it.print(14, y, id(font_text), dim, TextAlign::CENTER_LEFT, t.name.empty() ? "Timer" : t.name.substr(0, 14).c_str(), bg);
+          it.printf(226, y, id(font_large), white, bg, TextAlign::CENTER_RIGHT, "%u:%02u:%02u", (unsigned) (t.seconds_left / 3600),
+                    (unsigned) (t.seconds_left / 60 % 60), (unsigned) (t.seconds_left % 60));
+          y += 26;
+        }
+      } else if (shown > 0) {
+        // A page from Home Assistant
+        const auto &info = stick::pages[shown];
+        auto fit = [&](int x, int y, const std::string &text, BaseFont *font, Color c) {
+          int x1, y1, w, h;
+          it.get_text_bounds(0, 0, text.c_str(), font, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          it.print(x, y, w > 226 - x ? (BaseFont *) id(font_small) : font, c, TextAlign::CENTER_LEFT, text.c_str(), bg);
+        };
+        if (info.loaded == 0) {
+          it.print(120, 70, id(font_text), dim, TextAlign::CENTER, online ? "Loading..." : "Not connected", bg);
+        } else if (info.big.empty()) {
+          for (int i = 0; i < 4; i++) fit(14, 41 + i * 22, info.lines[i], id(font_text), white);
+        } else {
+          it.print(14, 43, id(font_large), white, TextAlign::CENTER_LEFT, info.big.c_str(), bg);
+          it.print(226, 43, id(font_small), dim, TextAlign::CENTER_RIGHT, info.side.c_str(), bg);
+          for (int i = 0; i < 3; i++) fit(14, 69 + i * 19, info.lines[i], id(font_small), i == 0 ? white : dim);
+        }
       } else if (timer != nullptr) {
         // Countdown
         const uint32_t left = timer->seconds_left;
@@ -1211,6 +1414,17 @@ display:
         const int a = atoi(id(away_score).c_str()), h = atoi(id(home_score).c_str());
         it.print(62, 40, id(font_large), dim, TextAlign::CENTER, id(away_name).c_str(), bg);
         it.print(178, 40, id(font_large), dim, TextAlign::CENTER, id(home_name).c_str(), bg);
+        if (live && !id(ball).empty()) {
+          // A football on the outer side of the team that has it
+          const bool away = id(ball) == "away";
+          int x1, y1, w, h;
+          it.get_text_bounds(0, 0, (away ? id(away_name) : id(home_name)).c_str(), id(font_large), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          const int cx = away ? std::max(9, 62 - w / 2 - 14) : std::min(230, 178 + w / 2 + 14);
+          const int half[] = {8, 7, 6, 5, 3};
+          for (int i = -4; i <= 4; i++) it.horizontal_line(cx - half[abs(i)], 40 + i, half[abs(i)] * 2 + 1, Color(190, 104, 46));
+          it.horizontal_line(cx - 3, 40, 7, white);
+          for (int i = -2; i <= 2; i += 2) it.vertical_line(cx + i, 39, 3, white);
+        }
         if (pre) {
           it.print(120, 40, id(font_small), dim, TextAlign::CENTER, "at", bg);
           it.print(120, 78, id(font_large), white, TextAlign::CENTER, id(game_status).c_str(), bg);

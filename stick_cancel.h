@@ -8,6 +8,7 @@
 // rest of the old audio until the next question has been understood.
 #pragma once
 #include <cmath>
+#include <string>
 #include <utility>
 #include <vector>
 #include "esphome/components/speaker/speaker.h"
@@ -123,6 +124,52 @@ inline const esphome::voice_assistant::Timer *next_timer(VoiceAssistant *va) {
       best = &t;
   }
   return best;
+}
+
+// The pages behind the second button. Home Assistant fills them in.
+struct Page {
+  const char *id, *title;
+  std::string big, side, lines[4];
+  uint32_t loaded = 0;
+};
+inline Page pages[] = {{"home", "Ready"}, {"weather", "Weather"}, {"scores", "Scores"}, {"lights", "Lights"}, {"network", "Network"}, {"timers", "Timers"}};
+inline constexpr int PAGES = 6, TIMERS = 5;
+
+// Pick up to turn on. Sets the BMI270 motion sensor to signal the M5PM1 power
+// chip when it moves, and keeps only those two powered. Register values follow
+// Bosch's BMI270 driver and M5Stack's M5PM1 driver.
+template<typename Chip> bool put(Chip *chip, uint8_t reg, uint8_t clear, uint8_t set) {
+  for (int i = 0; i < 3; i++) {
+    uint8_t now;
+    if (chip->read_bytes(reg, &now, 1) && chip->write_byte(reg, (now & ~clear) | set))
+      return true;
+    esphome::delay(5);
+  }
+  return false;
+}
+template<typename Imu, typename Power> bool wake_on_motion(Imu *imu, Power *power, bool on) {
+  // Off first: GPIO4 wakes nothing, and the sensor isn't powered while off
+  bool ok = put(power, 0x18, 1 << 4, 0) && put(power, 0x07, 1 << 5, 0);
+  if (!on || imu->is_failed())
+    return ok && !on;
+  uint8_t f[16];
+  ok = ok && imu->write_byte(0x7C, 0x00);  // full power while changing settings
+  esphome::delay(2);
+  ok = ok && imu->write_byte(0x2F, 1) && imu->read_bytes(0x30, f, 16);
+  if (!ok)
+    return false;
+  const uint16_t how_long = 10 | 0xE000;  // 200 ms, on any axis
+  const uint16_t how_hard = ((f[14] | (f[15] << 8)) & 0x7800) | 0xA0 | 0x8000;  // about 80 mg, enabled
+  f[12] = how_long & 0xFF; f[13] = how_long >> 8;
+  f[14] = how_hard & 0xFF; f[15] = how_hard >> 8;
+  ok = imu->write_bytes(0x30, f, 16);
+  ok = ok && imu->write_byte(0x40, 0x17) && imu->write_byte(0x7D, 0x04);  // accelerometer only, low power
+  ok = ok && imu->write_byte(0x53, 0x08) && imu->write_byte(0x55, 0x00) && imu->write_byte(0x56, 0x40);  // pulse INT1 low
+  ok = ok && imu->write_byte(0x7C, 0x01);
+  esphome::delay(400);  // let it settle, so the change itself doesn't count as motion
+  ok = ok && put(power, 0x17, 0x03, 0) && put(power, 0x10, 1 << 4, 0);   // GPIO4 is a plain input
+  ok = ok && put(power, 0x19, 1 << 4, 0) && put(power, 0x06, 0, 0x14);   // falling edge, 3.3 V rail on
+  return ok && put(power, 0x07, 0, 1 << 5) && put(power, 0x18, 1 << 3, 1 << 4);  // keep the rail, allow the wake
 }
 
 }  // namespace stick
