@@ -1,10 +1,15 @@
-// Lets the button stop a reply that is being spoken.
+// Helpers for the StickS3: stopping a spoken reply, tunes and timers.
+//
+// Stopping a reply:
 //
 // ESPHome's own voice_assistant.stop does nothing once a reply is playing on a
 // plain speaker, and Home Assistant keeps sending that reply until the next
 // question starts. So this ends the session on the stick and throws away the
 // rest of the old audio until the next question has been understood.
 #pragma once
+#include <cmath>
+#include <utility>
+#include <vector>
 #include "esphome/components/speaker/speaker.h"
 #include "esphome/components/voice_assistant/voice_assistant.h"
 
@@ -76,6 +81,35 @@ inline void accept_audio(VoiceAssistant *va, Speaker *speaker) {
   va->*part(Waiting{}) = false;
   va->*part(Ended{}) = false;
   va->*part(Output{}) = speaker;
+}
+
+// A short tune: pairs of pitch (0 = silence) and length in milliseconds
+inline std::vector<uint8_t> tune(std::initializer_list<std::pair<int, int>> notes) {
+  std::vector<uint8_t> out;
+  for (const auto &note : notes) {
+    const int count = note.second * 16;
+    for (int i = 0; i < count; i++) {
+      // Fade each end a little, so notes don't click
+      const float fade = std::min(1.0f, std::min(i, count - i) / 80.0f);
+      const float wave = note.first ? sinf(2.0f * 3.14159265f * note.first * i / 16000.0f) : 0.0f;
+      const int16_t v = (int16_t) (wave * fade * 11000.0f);
+      out.push_back(v & 0xFF);
+      out.push_back((v >> 8) & 0xFF);
+    }
+  }
+  return out;
+}
+
+inline void sound(Speaker *speaker, const std::vector<uint8_t> &audio) { speaker->play(audio.data(), audio.size()); }
+
+// The running timer that ends first, or nullptr. Ones at zero are over.
+inline const esphome::voice_assistant::Timer *next_timer(VoiceAssistant *va) {
+  const esphome::voice_assistant::Timer *best = nullptr;
+  for (const auto &t : va->get_timers()) {
+    if (t.seconds_left > 0 && (best == nullptr || t.seconds_left < best->seconds_left))
+      best = &t;
+  }
+  return best;
 }
 
 }  // namespace stick

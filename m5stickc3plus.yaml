@@ -1,7 +1,8 @@
 # Voice assistant firmware for the M5Stack StickS3 and Home Assistant.
 # Based on https://github.com/charrus/m5stick_ha_voice (MIT, Charlie Rusbridger).
 # Changes: new screen, battery level, volume slider, longer listening time,
-# button cancels a reply, turns off when idle, and no open fallback hotspot.
+# button cancels a reply, turns off when idle, timers, live games, and no open
+# fallback hotspot.
 # Needs stick_cancel.h in the same folder.
 
 substitutions:
@@ -21,6 +22,64 @@ globals:
     type: bool
     restore_value: no
     initial_value: "false"
+  # Timers
+  - id: ringing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: ring_name
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: last_rung
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: overdue
+    type: int
+    restore_value: no
+    initial_value: '0'
+  # The game being followed, sent by Home Assistant
+  - id: game_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: game_hidden
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: game_state
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: game_since
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: away_name
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: home_name
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: away_score
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: home_score
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: game_status
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: game_note
+    type: std::string
+    restore_value: no
+    initial_value: '""'
   # When the stick was last used, in milliseconds since it started
   - id: last_used
     type: uint32_t
@@ -252,6 +311,41 @@ logger:
 
 api:
   id: ha_api
+  actions:
+    - action: show_game
+      variables:
+        away: string
+        home: string
+        away_points: string
+        home_points: string
+        status: string
+        note: string
+        state: string   # pre, in or post
+        event: string   # us, them, final or empty
+      then:
+        - lambda: |-
+            id(away_name) = away;
+            id(home_name) = home;
+            id(away_score) = away_points;
+            id(home_score) = home_points;
+            id(game_status) = status;
+            id(game_note) = note;
+            if (!id(game_on) || id(game_state) != state) id(game_since) = millis();
+            id(game_state) = state;
+            id(game_on) = true;
+            if (!event.empty()) id(game_hidden) = false;
+        - script.execute: redraw_idle
+        - if:
+            condition:
+              lambda: return !event.empty();
+            then:
+              - script.execute:
+                  id: play_tune
+                  which: !lambda 'return event == "us" ? 1 : (event == "them" ? 2 : 3);'
+    - action: clear_game
+      then:
+        - lambda: id(game_on) = false;
+        - script.execute: redraw_idle
   on_client_connected:
     - component.update: sticks3_display
   on_client_disconnected:
@@ -427,6 +521,35 @@ voice_assistant:
         id(va_screen_state) = 4;
     - component.update: sticks3_display
 
+  on_timer_started:
+    - script.execute: redraw_idle
+  on_timer_updated:
+    - script.execute: redraw_idle
+  on_timer_cancelled:
+    - script.execute: redraw_idle
+  on_timer_finished:
+    - lambda: |-
+        if (timer.id == id(last_rung)) return;
+        id(last_rung) = timer.id;
+        id(ring_name) = timer.name;
+        id(ring).execute();
+  on_timer_tick:
+    - lambda: |-
+        // If Home Assistant restarted or dropped off, ring anyway
+        bool late = false;
+        for (const auto &t : timers) {
+          if (!t.is_active || t.seconds_left > 0 || t.id == id(last_rung)) continue;
+          late = true;
+          if (++id(overdue) >= 3) {
+            id(last_rung) = t.id;
+            id(ring_name) = t.name;
+            id(ring).execute();
+          }
+          break;
+        }
+        if (!late || id(overdue) >= 3) id(overdue) = 0;
+    - script.execute: redraw_idle
+
   on_error:
     - script.stop: va_listen_timeout
     - lambda: |-
@@ -482,6 +605,24 @@ binary_sensor:
       - lambda: id(last_used) = millis();
       - component.update: sticks3_display
 
+  # Second button: switch between the game and the clock
+  - platform: gpio
+    id: second_button
+    internal: true
+    pin:
+      number: GPIO12
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      - lambda: |-
+          id(last_used) = millis();
+          id(game_hidden) = !id(game_hidden);
+      - script.execute: redraw_idle
+
   - platform: gpio
     id: push_to_talk
     name: "Push to Talk"
@@ -510,6 +651,16 @@ script:
       - lambda: id(last_used) = millis();
       - if:
           condition:
+            lambda: return id(ringing);
+          then:
+            # A timer is ringing: the button only silences it
+            - script.stop: ring
+            - speaker.stop: sticks3_speaker
+            - lambda: id(ringing) = false;
+            - script.execute: redraw_idle
+            - script.stop: button_pressed
+      - if:
+          condition:
             script.is_running: power_down
           then:
             # About to turn off: the button only keeps it on
@@ -531,6 +682,90 @@ script:
                   - component.update: sticks3_display
                 else:
                   - script.execute: start_listening
+
+  # Redraws the clock, timer or game, but never over a conversation
+  - id: redraw_idle
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return id(va_screen_state) == 6 && (id(ringing) || stick::next_timer(id(va)) != nullptr || (id(game_on) && id(game_state) == "in"));
+          then:
+            - script.stop: power_down
+            - lambda: id(va_screen_state) = 0;
+      - if:
+          condition:
+            lambda: return id(va_screen_state) == 0;
+          then:
+            - component.update: sticks3_display
+
+  # 1 our side scored, 2 the other side scored, 3 final
+  - id: play_tune
+    mode: single
+    parameters:
+      which: int
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: game_sounds
+              - lambda: return !id(ringing);
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          then:
+            - lambda: id(sticks3_speaker)->start();
+            - wait_until:
+                condition:
+                  speaker.is_playing: sticks3_speaker
+                timeout: 2s
+            - lambda: |-
+                if (which == 1) stick::sound(id(sticks3_speaker), stick::tune({{784, 110}, {988, 110}, {1175, 260}}));
+                else if (which == 2) stick::sound(id(sticks3_speaker), stick::tune({{392, 160}, {330, 260}}));
+                else stick::sound(id(sticks3_speaker), stick::tune({{784, 150}, {0, 60}, {784, 150}, {0, 60}, {1047, 350}}));
+                id(sticks3_speaker)->finish();
+
+  # Rings for about a minute, or until the button is pressed
+  - id: ring
+    mode: single
+    then:
+      - lambda: id(ringing) = true;
+      - script.execute: redraw_idle
+      # Let a question or answer finish first
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          timeout: 30s
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - lambda: |-
+                id(cancelled) = true;
+                stick::cancel(id(va), id(sticks3_speaker));
+      - lambda: id(va_screen_state) = 0;
+      - component.update: sticks3_display
+      - repeat:
+          count: 45
+          then:
+            - wait_until:
+                condition:
+                  speaker.is_stopped: sticks3_speaker
+                timeout: 2s
+            - lambda: id(sticks3_speaker)->start();
+            - wait_until:
+                condition:
+                  speaker.is_playing: sticks3_speaker
+                timeout: 2s
+            - lambda: |-
+                stick::sound(id(sticks3_speaker), stick::tune({{988, 110}, {0, 70}, {988, 110}, {0, 70}, {1319, 200}}));
+                id(sticks3_speaker)->finish();
+            - delay: 1300ms
+      - lambda: id(ringing) = false;
+      - script.execute: redraw_idle
 
   - id: start_listening
     mode: single
@@ -626,6 +861,14 @@ switch:
       - lambda: id(last_used) = millis();
 
   - platform: template
+    id: game_sounds
+    name: "Game sounds"
+    icon: mdi:bullhorn
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+  - platform: template
     id: microphone_mute
     name: "Microphone Mute"
     icon: mdi:microphone-off
@@ -687,6 +930,13 @@ interval:
       - lambda: |-
           // Anything going on counts as being used
           if (id(va_screen_state) >= 1 && id(va_screen_state) <= 5) id(last_used) = millis();
+          if (id(ringing) || stick::next_timer(id(va)) != nullptr) id(last_used) = millis();
+          if (id(game_on) && id(game_state) == "in") id(last_used) = millis();
+          // A final score stays up for 10 minutes.
+          if (id(game_on) && id(game_state) == "post" && millis() - id(game_since) > 600000) {
+            id(game_on) = false;
+            id(redraw_idle).execute();
+          }
           if (id(plugged_in).state || id(updating) || !id(auto_off).state) id(last_used) = millis();
           if (millis() - id(last_used) > ${idle_seconds} * 1000 && !id(power_down).is_running()) {
             id(power_down).execute();
@@ -823,10 +1073,22 @@ display:
       const char *names[] = {"Ready", "Listening", "Heard you", "Thinking", "Answer", "Problem", "Idle"};
       const Color colors[] = {green, blue, amber, amber, green, red, amber};
       const int s = (state < 0 || state > 6) ? 0 : state;
-      const Color accent = (s == 0 && !online) ? red : colors[s];
+      const auto *timer = s == 0 ? stick::next_timer(id(va)) : nullptr;
+      const bool game = s == 0 && id(game_on) && !id(game_hidden);
+      const bool live = id(game_state) == "in";
+      const char *title = names[s];
+      Color accent = colors[s];
+      if (s == 0 && id(ringing)) { title = "Time's up"; accent = amber; }
+      else if (s == 0 && !online) { title = "Not connected"; accent = red; }
+      else if (timer != nullptr) { title = timer->is_active ? "Timer" : "Paused"; accent = amber; }
+      else if (game) { title = live ? "Live" : (id(game_state) == "post" ? "Final" : "Up next"); accent = live ? red : dim; }
       it.filled_circle(13, 14, 4, accent);
       it.print(24, 14, id(font_small), dim, TextAlign::CENTER_LEFT,
-               (s == 0 && !online) ? "Not connected" : names[s], bg);
+               title, bg);
+      auto clock_now = id(ha_time).now();
+      if (s == 0 && (timer != nullptr || game) && !id(ringing) && online && clock_now.is_valid()) {
+        it.printf(120, 14, id(font_small), dim, bg, TextAlign::CENTER, "%02d:%02d", clock_now.hour, clock_now.minute);
+      }
 
       if (id(battery_level).has_state()) {
         const int pct = std::max(0, std::min(100, (int) lroundf(id(battery_level).state)));
@@ -841,7 +1103,47 @@ display:
                   TextAlign::CENTER_RIGHT, "%d%%", pct);
       }
 
-      if (s == 0) {
+      if (s == 0 && id(ringing)) {
+        // Timer finished
+        pill(20, 34, 200, 66, 14, amber);
+        it.print(120, 67, id(font_large), bg, TextAlign::CENTER,
+                 id(ring_name).empty() ? "Timer done" : id(ring_name).substr(0, 16).c_str(), amber);
+        it.print(120, 117, id(font_small), dim, TextAlign::CENTER, "Press to stop", bg);
+      } else if (timer != nullptr) {
+        // Countdown
+        const uint32_t left = timer->seconds_left;
+        char text[16];
+        if (left >= 3600) snprintf(text, sizeof(text), "%u:%02u:%02u", (unsigned) (left / 3600), (unsigned) (left / 60 % 60), (unsigned) (left % 60));
+        else snprintf(text, sizeof(text), "%u:%02u", (unsigned) (left / 60), (unsigned) (left % 60));
+        if (!timer->name.empty()) it.print(120, 35, id(font_small), dim, TextAlign::CENTER, timer->name.substr(0, 28).c_str(), bg);
+        it.print(120, 67, id(font_clock), left <= 10 ? amber : white, TextAlign::CENTER, text, bg);
+        pill(20, 97, 200, 8, 3, panel);
+        const int done = timer->total_seconds ? 200 * std::min(left, timer->total_seconds) / timer->total_seconds : 0;
+        if (done >= 8) pill(20, 97, done, 8, 3, amber);
+        int more = -1;
+        for (const auto &t : id(va).get_timers()) if (t.seconds_left > 0) more++;
+        if (id(game_on)) {
+          it.printf(120, 121, id(font_small), dim, bg, TextAlign::CENTER, "%s %s  %s %s", id(away_name).c_str(),
+                    id(away_score).c_str(), id(home_name).c_str(), id(home_score).c_str());
+        } else if (more > 0) {
+          it.printf(120, 121, id(font_small), dim, bg, TextAlign::CENTER, "+%d more", more);
+        }
+      } else if (game) {
+        // Score
+        const bool pre = id(game_state) == "pre";
+        const int a = atoi(id(away_score).c_str()), h = atoi(id(home_score).c_str());
+        it.print(62, 40, id(font_large), dim, TextAlign::CENTER, id(away_name).c_str(), bg);
+        it.print(178, 40, id(font_large), dim, TextAlign::CENTER, id(home_name).c_str(), bg);
+        if (pre) {
+          it.print(120, 40, id(font_small), dim, TextAlign::CENTER, "at", bg);
+          it.print(120, 78, id(font_large), white, TextAlign::CENTER, id(game_status).c_str(), bg);
+        } else {
+          it.print(62, 76, id(font_clock), a >= h ? white : dim, TextAlign::CENTER, id(away_score).c_str(), bg);
+          it.print(178, 76, id(font_clock), h >= a ? white : dim, TextAlign::CENTER, id(home_score).c_str(), bg);
+          it.print(120, 107, id(font_small), live ? amber : dim, TextAlign::CENTER, id(game_status).c_str(), bg);
+        }
+        it.print(120, 124, id(font_small), dim, TextAlign::CENTER, id(game_note).substr(0, 32).c_str(), bg);
+      } else if (s == 0) {
         // Clock
         auto now = id(ha_time).now();
         if (now.is_valid()) {
